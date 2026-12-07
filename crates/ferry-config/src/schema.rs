@@ -1,0 +1,498 @@
+use ferry_core::BufferingMode;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FerryConfig {
+    #[serde(default)]
+    pub basic: BasicConfig,
+    #[serde(default)]
+    pub listeners: BTreeMap<String, ListenerConfig>,
+    #[serde(default)]
+    pub tenants: BTreeMap<String, TenantConfig>,
+    #[serde(default)]
+    pub routes: BTreeMap<String, RouteConfig>,
+    #[serde(default)]
+    pub escapers: BTreeMap<String, EscaperConfig>,
+    #[serde(default)]
+    pub plugins: BTreeMap<String, PluginConfig>,
+    #[serde(default)]
+    pub certificates: BTreeMap<String, CertificateConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BasicConfig {
+    #[serde(default = "default_name")]
+    pub name: String,
+    #[serde(default = "default_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub threads: usize,
+    #[serde(default = "default_graceful_secs")]
+    pub graceful_shutdown_secs: u64,
+    #[serde(default)]
+    pub admin_addr: Option<String>,
+    #[serde(default)]
+    pub timeouts: TimeoutConfig,
+}
+
+impl Default for BasicConfig {
+    fn default() -> Self {
+        Self {
+            name: default_name(),
+            mode: default_mode(),
+            threads: 0,
+            graceful_shutdown_secs: default_graceful_secs(),
+            admin_addr: None,
+            timeouts: TimeoutConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeoutConfig {
+    #[serde(default = "default_10")]
+    pub tls_handshake_secs: u64,
+    #[serde(default = "default_15")]
+    pub client_header_secs: u64,
+    #[serde(default = "default_30")]
+    pub client_body_secs: u64,
+    #[serde(default = "default_65")]
+    pub client_keepalive_secs: u64,
+    #[serde(default = "default_3")]
+    pub upstream_connect_secs: u64,
+    #[serde(default = "default_30")]
+    pub upstream_first_byte_secs: u64,
+    #[serde(default = "default_60")]
+    pub upstream_read_secs: u64,
+}
+
+impl Default for TimeoutConfig {
+    fn default() -> Self {
+        Self {
+            tls_handshake_secs: 10,
+            client_header_secs: 15,
+            client_body_secs: 30,
+            client_keepalive_secs: 65,
+            upstream_connect_secs: 3,
+            upstream_first_byte_secs: 30,
+            upstream_read_secs: 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListenerConfig {
+    pub addr: String,
+    #[serde(default = "default_protocols")]
+    pub protocols: Vec<String>,
+    #[serde(default)]
+    pub tls: bool,
+    /// Reject TLS handshakes with unknown SNI instead of serving a default certificate (Nginx parity)
+    #[serde(default = "default_true")]
+    pub ssl_reject_handshake: bool,
+    #[serde(default)]
+    pub default_cert: Option<String>,
+    #[serde(default)]
+    pub proxy_protocol: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TenantConfig {
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub vips: Vec<String>,
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
+    #[serde(default)]
+    pub trusted_ip_header: Option<String>,
+    #[serde(default)]
+    pub max_conns: Option<u64>,
+    #[serde(default)]
+    pub default_escaper: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouteConfig {
+    pub listener: String,
+    #[serde(default = "default_tenant")]
+    pub tenant: String,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub path_prefix: Option<String>,
+    #[serde(default)]
+    pub path_exact: Option<String>,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub condition: Option<String>,
+    #[serde(default)]
+    pub buffering: BufferingMode,
+    #[serde(default)]
+    pub plugins: Vec<String>,
+    pub escaper: String,
+    #[serde(default)]
+    pub mirror: Option<MirrorConfig>,
+    #[serde(default)]
+    pub fallback: Option<FallbackConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MirrorConfig {
+    pub escaper: String,
+    #[serde(default = "default_sample_rate")]
+    pub sample_rate: f64,
+    #[serde(default = "default_mirror_max_in_flight")]
+    pub max_in_flight: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FallbackConfig {
+    #[serde(default = "default_503")]
+    pub status: u16,
+    #[serde(default = "default_fallback_body")]
+    pub body: String,
+    #[serde(default)]
+    pub content_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EscaperConfig {
+    UpstreamPool(UpstreamPoolConfig),
+    StaticFs(StaticFsConfig),
+    DirectResponse(DirectResponseConfig),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpstreamPoolConfig {
+    #[serde(default = "default_lb")]
+    pub lb: String, // swrr | wlc | consistent_hash
+    #[serde(default)]
+    pub consistent_hash_key: Option<String>, // client_ip | path | header:<name>
+    #[serde(default = "default_scheme")]
+    pub scheme: String, // http | https
+    #[serde(default)]
+    pub slow_start_secs: u64,
+    #[serde(default)]
+    pub retry: RetryConfig,
+    #[serde(default)]
+    pub health_check: Option<HealthCheckConfig>,
+    /// Flat standalone targets (auto-wrapped into default subcluster)
+    #[serde(default)]
+    pub targets: Vec<TargetConfig>,
+    /// Two-tier BFE-style GSLB weights: subcluster_name (or "BLACKHOLE") -> weight
+    #[serde(default)]
+    pub gslb: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub subclusters: BTreeMap<String, SubClusterConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SubClusterConfig {
+    #[serde(default)]
+    pub targets: Vec<TargetConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TargetConfig {
+    pub addr: String,
+    #[serde(default = "default_weight")]
+    pub weight: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetryConfig {
+    #[serde(default = "default_1")]
+    pub max_tries: u32,
+    #[serde(default = "default_retry_budget")]
+    pub budget_ratio: f64,
+    #[serde(default = "default_retry_on")]
+    pub on: Vec<String>,
+    #[serde(default)]
+    pub allow_non_idempotent: bool,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            max_tries: 1,
+            budget_ratio: default_retry_budget(),
+            on: default_retry_on(),
+            allow_non_idempotent: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthCheckConfig {
+    #[serde(default = "default_hc_path")]
+    pub path: String,
+    #[serde(default = "default_5")]
+    pub interval_secs: u64,
+    #[serde(default = "default_2")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_2_u32")]
+    pub unhealthy_threshold: u32,
+    #[serde(default = "default_2_u32")]
+    pub healthy_threshold: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StaticFsConfig {
+    pub root: String,
+    #[serde(default = "default_index")]
+    pub index: String,
+    #[serde(default)]
+    pub spa_fallback: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectResponseConfig {
+    #[serde(default = "default_200")]
+    pub status: u16,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub content_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "category", rename_all = "snake_case")]
+pub enum PluginConfig {
+    IpAcl {
+        #[serde(default)]
+        condition: Option<String>,
+        #[serde(default)]
+        allow: Vec<String>,
+        #[serde(default)]
+        deny: Vec<String>,
+        #[serde(default = "default_403")]
+        deny_status: u16,
+    },
+    RateLimit {
+        #[serde(default)]
+        condition: Option<String>,
+        /// Key dimension(s), supports composite '+' e.g. "client_ip", "tenant+path", "header:X-Api-Key"
+        #[serde(default = "default_rate_key")]
+        key: String,
+        /// Algorithm: token_bucket | gcra | sliding_window
+        #[serde(default = "default_rate_algo")]
+        algorithm: String,
+        #[serde(default)]
+        rps: f64,
+        #[serde(default)]
+        burst: u64,
+        #[serde(default = "default_1_u64")]
+        window_secs: u64,
+        /// For GCRA: true = instant burst, false = Nginx-style pacing delay
+        #[serde(default = "default_true")]
+        nodelay: bool,
+        #[serde(default)]
+        max_conns: u64,
+        #[serde(default = "default_max_entries")]
+        max_entries: usize,
+        #[serde(default = "default_300")]
+        entry_ttl_secs: u64,
+        /// Emit X-RateLimit-Limit / Remaining / Reset headers
+        #[serde(default = "default_true")]
+        emit_headers: bool,
+        /// Per-connection downlink bandwidth limit in bytes/sec (Nginx limit_rate)
+        #[serde(default)]
+        limit_rate_bytes: u64,
+        /// Free byte allowance before throttling kicks in (Nginx limit_rate_after)
+        #[serde(default)]
+        limit_rate_after_bytes: u64,
+    },
+    Headers {
+        #[serde(default)]
+        condition: Option<String>,
+        #[serde(default)]
+        request_set: BTreeMap<String, String>,
+        #[serde(default)]
+        request_remove: Vec<String>,
+        #[serde(default)]
+        response_set: BTreeMap<String, String>,
+        #[serde(default)]
+        response_remove: Vec<String>,
+    },
+    Rewrite {
+        #[serde(default)]
+        condition: Option<String>,
+        #[serde(default)]
+        strip_prefix: Option<String>,
+        #[serde(default)]
+        regex: Option<String>,
+        #[serde(default)]
+        replacement: Option<String>,
+    },
+    Redirect {
+        #[serde(default)]
+        condition: Option<String>,
+        location: String,
+        #[serde(default = "default_302")]
+        status: u16,
+    },
+    Auth {
+        #[serde(default)]
+        condition: Option<String>,
+        mode: String, // basic | bearer | jwt_hs256
+        #[serde(default)]
+        users: BTreeMap<String, String>, // user -> password (supports env:// / file://)
+        #[serde(default)]
+        tokens: Vec<String>,
+        #[serde(default)]
+        jwt_secret: Option<String>,
+        #[serde(default = "default_realm")]
+        realm: String,
+    },
+    Tag {
+        #[serde(default)]
+        condition: Option<String>,
+        tag: String,
+        #[serde(default = "default_true")]
+        inject_header: bool,
+    },
+    AuditLog {
+        #[serde(default)]
+        condition: Option<String>,
+        #[serde(default)]
+        output_file: Option<String>,
+        #[serde(default = "default_redact_headers")]
+        redact_headers: Vec<String>,
+        #[serde(default = "default_true")]
+        hash_chain: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CertificateConfig {
+    pub domains: Vec<String>,
+    pub cert_path: String,
+    pub key_path: String,
+}
+
+fn default_name() -> String {
+    "ferry-node".into()
+}
+fn default_mode() -> String {
+    "standalone".into()
+}
+fn default_graceful_secs() -> u64 {
+    30
+}
+fn default_protocols() -> Vec<String> {
+    vec!["http1".into(), "http2".into()]
+}
+fn default_tenant() -> String {
+    "default".into()
+}
+fn default_lb() -> String {
+    "swrr".into()
+}
+fn default_scheme() -> String {
+    "http".into()
+}
+fn default_weight() -> u32 {
+    10
+}
+fn default_retry_budget() -> f64 {
+    0.2
+}
+fn default_retry_on() -> Vec<String> {
+    vec![
+        "connect_error".into(),
+        "timeout".into(),
+        "http_502".into(),
+        "http_503".into(),
+        "http_504".into(),
+    ]
+}
+fn default_hc_path() -> String {
+    "/ping".into()
+}
+fn default_index() -> String {
+    "index.html".into()
+}
+fn default_sample_rate() -> f64 {
+    1.0
+}
+fn default_mirror_max_in_flight() -> usize {
+    256
+}
+fn default_fallback_body() -> String {
+    "Service temporarily unavailable".into()
+}
+fn default_rate_key() -> String {
+    "client_ip".into()
+}
+fn default_rate_algo() -> String {
+    "token_bucket".into()
+}
+fn default_1_u64() -> u64 {
+    1
+}
+fn default_300() -> u64 {
+    300
+}
+fn default_max_entries() -> usize {
+    100_000
+}
+fn default_realm() -> String {
+    "Ferry".into()
+}
+fn default_redact_headers() -> Vec<String> {
+    vec![
+        "authorization".into(),
+        "cookie".into(),
+        "set-cookie".into(),
+        "x-api-key".into(),
+    ]
+}
+fn default_true() -> bool {
+    true
+}
+fn default_1() -> u32 {
+    1
+}
+fn default_2_u32() -> u32 {
+    2
+}
+fn default_2() -> u64 {
+    2
+}
+fn default_3() -> u64 {
+    3
+}
+fn default_5() -> u64 {
+    5
+}
+fn default_10() -> u64 {
+    10
+}
+fn default_15() -> u64 {
+    15
+}
+fn default_30() -> u64 {
+    30
+}
+fn default_60() -> u64 {
+    60
+}
+fn default_65() -> u64 {
+    65
+}
+fn default_200() -> u16 {
+    200
+}
+fn default_302() -> u16 {
+    302
+}
+fn default_403() -> u16 {
+    403
+}
+fn default_503() -> u16 {
+    503
+}

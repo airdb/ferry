@@ -1,0 +1,15 @@
+[package]
+name = "ferry-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ferry-config.workspace = true
+ferry-core.workspace = true
+http.workspace = true
+ipnet.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true

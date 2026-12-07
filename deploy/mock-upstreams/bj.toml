@@ -1,0 +1,34 @@
+[basic]
+name = "mock-upstream-bj"
+
+[listeners.http]
+addr = "0.0.0.0:8080"
+
+[escapers.ping_ok]
+type = "direct_response"
+status = 200
+content_type = "application/json; charset=utf-8"
+body = '{"ok":true,"idc":"idc_bj"}'
+
+[escapers.api_ok]
+type = "direct_response"
+status = 200
+content_type = "application/json; charset=utf-8"
+body = '{"upstream":"upstream-bj","idc":"idc_bj"}'
+
+[plugins.echo_hdrs]
+category = "headers"
+response_set = { "X-Mock-Upstream" = "upstream-bj", "X-Mock-Path" = "$path" }
+
+[routes.ping]
+listener = "http"
+path_exact = "/ping"
+priority = 100
+escaper = "ping_ok"
+
+[routes.all]
+listener = "http"
+path_prefix = "/"
+priority = 10
+plugins = ["echo_hdrs"]
+escaper = "api_ok"

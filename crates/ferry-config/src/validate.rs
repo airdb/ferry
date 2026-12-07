@@ -1,0 +1,308 @@
+use crate::schema::{EscaperConfig, FerryConfig, PluginConfig};
+use ferry_core::ProxyError;
+use ferry_expr::Condition;
+use ipnet::IpNet;
+use regex::Regex;
+use std::net::SocketAddr;
+use std::str::FromStr;
+
+pub fn resolve_secret(raw: &str) -> Result<String, ProxyError> {
+    if let Some(var) = raw.strip_prefix("env://") {
+        std::env::var(var).map_err(|_| {
+            ProxyError::Config(format!("secret env var '{var}' is not set"))
+        })
+    } else if let Some(path) = raw.strip_prefix("file://") {
+        std::fs::read_to_string(path)
+            .map(|s| s.trim_end_matches(&['\r', '\n'][..]).to_string())
+            .map_err(|e| ProxyError::Config(format!("failed reading secret file '{path}': {e}")))
+    } else {
+        Ok(raw.to_string())
+    }
+}
+
+pub fn validate_config(cfg: &FerryConfig) -> Result<(), ProxyError> {
+    if cfg.listeners.is_empty() {
+        return Err(ProxyError::Config(
+            "at least one [listeners.<name>] must be defined".into(),
+        ));
+    }
+
+    if let Some(admin) = &cfg.basic.admin_addr {
+        admin.parse::<SocketAddr>().map_err(|e| {
+            ProxyError::Config(format!("invalid basic.admin_addr '{admin}': {e}"))
+        })?;
+    }
+
+    for (name, l) in &cfg.listeners {
+        l.addr.parse::<SocketAddr>().map_err(|e| {
+            ProxyError::Config(format!("listener '{name}' invalid addr '{}': {e}", l.addr))
+        })?;
+        if let Some(cert) = &l.default_cert {
+            if !cfg.certificates.contains_key(cert) {
+                return Err(ProxyError::Config(format!(
+                    "listener '{name}' references unknown default_cert '{cert}'"
+                )));
+            }
+        }
+    }
+
+    for (tname, tenant) in &cfg.tenants {
+        for cidr in &tenant.trusted_proxies {
+            parse_cidr_or_ip(cidr).map_err(|e| {
+                ProxyError::Config(format!(
+                    "tenant '{tname}' invalid trusted_proxies '{cidr}': {e}"
+                ))
+            })?;
+        }
+        if let Some(esc) = &tenant.default_escaper {
+            if !cfg.escapers.contains_key(esc) {
+                return Err(ProxyError::Config(format!(
+                    "tenant '{tname}' references unknown default_escaper '{esc}'"
+                )));
+            }
+        }
+    }
+
+    for (pname, plugin) in &cfg.plugins {
+        validate_plugin(pname, plugin)?;
+    }
+
+    for (ename, escaper) in &cfg.escapers {
+        validate_escaper(ename, escaper)?;
+    }
+
+    for (rname, route) in &cfg.routes {
+        if !cfg.listeners.contains_key(&route.listener) {
+            return Err(ProxyError::Config(format!(
+                "route '{rname}' references unknown listener '{}'",
+                route.listener
+            )));
+        }
+        if route.tenant != "default" && !cfg.tenants.contains_key(&route.tenant) {
+            return Err(ProxyError::Config(format!(
+                "route '{rname}' references unknown tenant '{}'",
+                route.tenant
+            )));
+        }
+        if !cfg.escapers.contains_key(&route.escaper) {
+            return Err(ProxyError::Config(format!(
+                "route '{rname}' references unknown escaper '{}'",
+                route.escaper
+            )));
+        }
+        for pname in &route.plugins {
+            if !cfg.plugins.contains_key(pname) {
+                return Err(ProxyError::Config(format!(
+                    "route '{rname}' references unknown plugin '{pname}'"
+                )));
+            }
+        }
+        if let Some(cond) = &route.condition {
+            Condition::compile(cond).map_err(|e| {
+                ProxyError::Config(format!("route '{rname}' invalid condition: {e}"))
+            })?;
+        }
+        if let Some(mirror) = &route.mirror {
+            if !cfg.escapers.contains_key(&mirror.escaper) {
+                return Err(ProxyError::Config(format!(
+                    "route '{rname}' mirror references unknown escaper '{}'",
+                    mirror.escaper
+                )));
+            }
+            if !(0.0..=1.0).contains(&mirror.sample_rate) {
+                return Err(ProxyError::Config(format!(
+                    "route '{rname}' mirror sample_rate must be in [0.0, 1.0]"
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_plugin(name: &str, plugin: &PluginConfig) -> Result<(), ProxyError> {
+    let cond_opt = match plugin {
+        PluginConfig::IpAcl {
+            condition,
+            allow,
+            deny,
+            ..
+        } => {
+            for cidr in allow.iter().chain(deny.iter()) {
+                parse_cidr_or_ip(cidr).map_err(|e| {
+                    ProxyError::Config(format!("plugin '{name}' invalid CIDR '{cidr}': {e}"))
+                })?;
+            }
+            condition
+        }
+        PluginConfig::RateLimit {
+            condition,
+            algorithm,
+            rps,
+            ..
+        } => {
+            if !matches!(algorithm.as_str(), "token_bucket" | "gcra" | "sliding_window") {
+                return Err(ProxyError::Config(format!(
+                    "plugin '{name}' unsupported rate_limit algorithm '{algorithm}'"
+                )));
+            }
+            if *rps < 0.0 {
+                return Err(ProxyError::Config(format!(
+                    "plugin '{name}' rps cannot be negative"
+                )));
+            }
+            condition
+        }
+        PluginConfig::Headers { condition, .. } => condition,
+        PluginConfig::Rewrite {
+            condition, regex, ..
+        } => {
+            if let Some(pat) = regex {
+                Regex::new(pat).map_err(|e| {
+                    ProxyError::Config(format!("plugin '{name}' invalid regex '{pat}': {e}"))
+                })?;
+            }
+            condition
+        }
+        PluginConfig::Redirect {
+            condition, status, ..
+        } => {
+            if !(300..=399).contains(status) {
+                return Err(ProxyError::Config(format!(
+                    "plugin '{name}' redirect status must be 3xx"
+                )));
+            }
+            condition
+        }
+        PluginConfig::Auth {
+            condition,
+            mode,
+            jwt_secret,
+            ..
+        } => {
+            match mode.as_str() {
+                "basic" | "bearer" => {}
+                "jwt_hs256" => {
+                    if jwt_secret.is_none() {
+                        return Err(ProxyError::Config(format!(
+                            "plugin '{name}' jwt_hs256 mode requires jwt_secret"
+                        )));
+                    }
+                }
+                other => {
+                    return Err(ProxyError::Config(format!(
+                        "plugin '{name}' unsupported auth mode '{other}'"
+                    )));
+                }
+            }
+            condition
+        }
+        PluginConfig::Tag { condition, .. } => condition,
+        PluginConfig::AuditLog { condition, .. } => condition,
+    };
+
+    if let Some(cond) = cond_opt {
+        Condition::compile(cond)
+            .map_err(|e| ProxyError::Config(format!("plugin '{name}' invalid condition: {e}")))?;
+    }
+    Ok(())
+}
+
+fn validate_escaper(name: &str, escaper: &EscaperConfig) -> Result<(), ProxyError> {
+    match escaper {
+        EscaperConfig::UpstreamPool(pool) => {
+            if !matches!(pool.lb.as_str(), "swrr" | "wlc" | "consistent_hash") {
+                return Err(ProxyError::Config(format!(
+                    "escaper '{name}' unsupported lb '{}'",
+                    pool.lb
+                )));
+            }
+            if pool.targets.is_empty() && pool.subclusters.is_empty() {
+                return Err(ProxyError::Config(format!(
+                    "escaper '{name}' must specify either targets or subclusters"
+                )));
+            }
+            for sc in pool.gslb.keys() {
+                if sc != "BLACKHOLE" && !pool.subclusters.contains_key(sc) {
+                    return Err(ProxyError::Config(format!(
+                        "escaper '{name}' gslb references unknown subcluster '{sc}'"
+                    )));
+                }
+            }
+            if !(0.0..=1.0).contains(&pool.retry.budget_ratio) {
+                return Err(ProxyError::Config(format!(
+                    "escaper '{name}' retry.budget_ratio must be in [0.0, 1.0]"
+                )));
+            }
+            Ok(())
+        }
+        EscaperConfig::StaticFs(fs) => {
+            if fs.root.is_empty() {
+                return Err(ProxyError::Config(format!(
+                    "escaper '{name}' static_fs.root cannot be empty"
+                )));
+            }
+            Ok(())
+        }
+        EscaperConfig::DirectResponse(_) => Ok(()),
+    }
+}
+
+pub fn parse_cidr_or_ip(s: &str) -> Result<IpNet, String> {
+    if let Ok(net) = IpNet::from_str(s) {
+        return Ok(net);
+    }
+    if let Ok(ip) = std::net::IpAddr::from_str(s) {
+        return Ok(IpNet::from(ip));
+    }
+    Err(format!("not a valid IP or CIDR: {s}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_valid_config_passes() {
+        let raw = r#"
+[listeners.http]
+addr = "127.0.0.1:8080"
+
+[escapers.api]
+type = "upstream_pool"
+lb = "swrr"
+[escapers.api.gslb]
+bj = 90
+BLACKHOLE = 10
+[escapers.api.subclusters.bj]
+targets = [{ addr = "127.0.0.1:9000", weight = 10 }]
+
+[routes.main]
+listener = "http"
+hosts = ["example.com"]
+path_prefix = "/v1/"
+condition = 'req.method in ["GET", "POST"]'
+escaper = "api"
+"#;
+        let cfg: FerryConfig = toml::from_str(raw).unwrap();
+        validate_config(&cfg).unwrap();
+    }
+
+    #[test]
+    fn test_unknown_plugin_fails_validation() {
+        let raw = r#"
+[listeners.http]
+addr = "127.0.0.1:8080"
+[escapers.api]
+type = "direct_response"
+status = 200
+body = "ok"
+[routes.main]
+listener = "http"
+plugins = ["missing_plugin"]
+escaper = "api"
+"#;
+        let cfg: FerryConfig = toml::from_str(raw).unwrap();
+        assert!(validate_config(&cfg).is_err());
+    }
+}

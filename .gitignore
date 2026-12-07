@@ -1,0 +1,6 @@
+/target
+/logs
+**/*.rs.bk
+.DS_Store
+*.log
+*.jsonl

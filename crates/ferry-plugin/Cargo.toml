@@ -1,0 +1,26 @@
+[package]
+name = "ferry-plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+dashmap.workspace = true
+ferry-config.workspace = true
+ferry-core.workspace = true
+ferry-expr.workspace = true
+ferry-ratelimit.workspace = true
+hmac.workspace = true
+http.workspace = true
+ipnet.workspace = true
+parking_lot.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true

@@ -1,0 +1,14 @@
+[package]
+name = "ferry-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+ferry-core.workspace = true
+ferry-expr.workspace = true
+ipnet.workspace = true
+regex.workspace = true
+serde.workspace = true
+toml.workspace = true

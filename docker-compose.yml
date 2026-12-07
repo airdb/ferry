@@ -1,0 +1,94 @@
+services:
+  ferry:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ferry:local
+    container_name: ferry
+    restart: unless-stopped
+    ports:
+      - "${FERRY_HTTP_PORT:-8080}:8080"
+      - "${FERRY_ADMIN_PORT:-9090}:9090"
+    expose:
+      - "8080"
+      - "9090"
+    volumes:
+      - ./deploy/ferry.docker.toml:/etc/ferry/ferry.toml:ro
+      - ./logs:/var/log/ferry
+    environment:
+      - RUST_LOG=${RUST_LOG:-info}
+    depends_on:
+      - upstream-bj
+      - upstream-sh
+      - upstream-shadow
+    networks:
+      - ferry-net
+
+  upstream-bj:
+    image: ferry:local
+    pull_policy: never
+    container_name: ferry-upstream-bj
+    restart: unless-stopped
+    expose:
+      - "8080"
+    volumes:
+      - ./deploy/mock-upstreams/bj.toml:/etc/ferry/ferry.toml:ro
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ferry-ctl", "ping", "--addr", "127.0.0.1:8080", "--path", "/ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    networks:
+      - ferry-net
+
+  upstream-sh:
+    image: ferry:local
+    pull_policy: never
+    container_name: ferry-upstream-sh
+    restart: unless-stopped
+    expose:
+      - "8080"
+    volumes:
+      - ./deploy/mock-upstreams/sh.toml:/etc/ferry/ferry.toml:ro
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ferry-ctl", "ping", "--addr", "127.0.0.1:8080", "--path", "/ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    networks:
+      - ferry-net
+
+  upstream-shadow:
+    image: ferry:local
+    pull_policy: never
+    container_name: ferry-upstream-shadow
+    restart: unless-stopped
+    expose:
+      - "8080"
+    volumes:
+      - ./deploy/mock-upstreams/shadow.toml:/etc/ferry/ferry.toml:ro
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ferry-ctl", "ping", "--addr", "127.0.0.1:8080", "--path", "/ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    networks:
+      - ferry-net
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: ferry-prometheus
+    profiles: ["obs"]
+    restart: unless-stopped
+    ports:
+      - "${PROMETHEUS_PORT:-9091}:9090"
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      - ferry
+    networks:
+      - ferry-net
+
+networks:
+  ferry-net:
+    driver: bridge

@@ -1,0 +1,6 @@
+target/
+.git/
+logs/
+*.log
+*.jsonl
+.DS_Store

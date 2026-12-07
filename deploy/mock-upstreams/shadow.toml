@@ -1,0 +1,29 @@
+[basic]
+name = "mock-upstream-shadow"
+
+[listeners.http]
+addr = "0.0.0.0:8080"
+
+[escapers.ping_ok]
+type = "direct_response"
+status = 200
+content_type = "application/json; charset=utf-8"
+body = '{"ok":true,"role":"shadow"}'
+
+[escapers.api_ok]
+type = "direct_response"
+status = 200
+content_type = "application/json; charset=utf-8"
+body = '{"upstream":"upstream-shadow","role":"mirror"}'
+
+[routes.ping]
+listener = "http"
+path_exact = "/ping"
+priority = 100
+escaper = "ping_ok"
+
+[routes.all]
+listener = "http"
+path_prefix = "/"
+priority = 10
+escaper = "api_ok"

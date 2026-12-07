@@ -1,0 +1,60 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ferry-core",
+    "crates/ferry-expr",
+    "crates/ferry-config",
+    "crates/ferry-ratelimit",
+    "crates/ferry-escaper",
+    "crates/ferry-plugin",
+    "crates/ferry-transport",
+    "crates/ferry-proxy",
+    "bin/ferry",
+    "bin/ferry-ctl",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+arc-swap = "1"
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+dashmap = "6"
+futures-util = "0.3"
+hmac = "0.12"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+ipnet = "2"
+parking_lot = "0.12"
+rand = "0.8"
+regex = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1", features = ["v4"] }
+
+ferry-core = { path = "crates/ferry-core" }
+ferry-expr = { path = "crates/ferry-expr" }
+ferry-config = { path = "crates/ferry-config" }
+ferry-ratelimit = { path = "crates/ferry-ratelimit" }
+ferry-escaper = { path = "crates/ferry-escaper" }
+ferry-plugin = { path = "crates/ferry-plugin" }
+ferry-transport = { path = "crates/ferry-transport" }
+ferry-proxy = { path = "crates/ferry-proxy" }

@@ -1,0 +1,131 @@
+# Ferry Docker Compose Runtime Configuration
+# Editing this file while containers run triggers automatic zero-downtime ArcSwap hot reload.
+
+[basic]
+name = "ferry-docker-edge"
+mode = "standalone"
+graceful_shutdown_secs = 30
+admin_addr = "0.0.0.0:9090"
+
+[basic.timeouts]
+tls_handshake_secs = 10
+client_header_secs = 15
+client_body_secs = 30
+client_keepalive_secs = 65
+upstream_connect_secs = 3
+upstream_first_byte_secs = 30
+upstream_read_secs = 60
+
+[listeners.http_8080]
+addr = "0.0.0.0:8080"
+protocols = ["http1", "http2"]
+tls = false
+ssl_reject_handshake = true
+proxy_protocol = false
+
+[tenants.commerce]
+hosts = ["api.example.com", "localhost", "127.0.0.1"]
+trusted_proxies = ["127.0.0.1/32", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+
+[plugins.ip_guard]
+category = "ip_acl"
+deny = ["198.51.100.0/24"]
+
+[plugins.rate_guard]
+category = "rate_limit"
+key = "client_ip+path"
+algorithm = "gcra"
+rps = 50.0
+burst = 100
+nodelay = true
+max_conns = 100
+max_entries = 100000
+emit_headers = true
+
+[plugins.canary_tag]
+category = "tag"
+condition = 'req.header("X-Canary") == "true"'
+tag = "canary:v2"
+inject_header = true
+
+[plugins.std_headers]
+category = "headers"
+request_set = { "X-Ferry-Tenant" = "$tenant" }
+response_set = { "X-Powered-By" = "Ferry/0.1", "X-Request-Id" = "$request_id", "X-Served-SubCluster" = "$upstream_subcluster", "X-Ferry-Tags" = "$tags" }
+
+[plugins.compliance_audit]
+category = "audit_log"
+output_file = "/var/log/ferry/audit.jsonl"
+redact_headers = ["authorization", "cookie", "x-api-key"]
+hash_chain = true
+
+[escapers.health_ok]
+type = "direct_response"
+status = 200
+content_type = "application/json; charset=utf-8"
+body = '{"status":"ok","gateway":"ferry"}'
+
+[escapers.api_pool]
+type = "upstream_pool"
+lb = "swrr"
+slow_start_secs = 15
+
+[escapers.api_pool.retry]
+max_tries = 2
+budget_ratio = 0.2
+on = ["connect_error", "timeout", "http_502", "http_503"]
+
+[escapers.api_pool.health_check]
+path = "/ping"
+interval_secs = 5
+timeout_secs = 2
+
+[escapers.api_pool.gslb]
+idc_bj = 80
+idc_sh = 20
+BLACKHOLE = 0
+
+[escapers.api_pool.subclusters.idc_bj]
+targets = [
+  { addr = "upstream-bj:8080", weight = 10 },
+]
+
+[escapers.api_pool.subclusters.idc_sh]
+targets = [
+  { addr = "upstream-sh:8080", weight = 10 },
+]
+
+[escapers.shadow_pool]
+type = "upstream_pool"
+targets = [
+  { addr = "upstream-shadow:8080", weight = 10 },
+]
+
+[routes.health]
+listener = "http_8080"
+path_exact = "/ping"
+priority = 100
+plugins = ["std_headers"]
+escaper = "health_ok"
+
+[routes.canary_api]
+listener = "http_8080"
+tenant = "commerce"
+path_prefix = "/v1/"
+priority = 50
+condition = 'req.header("X-Canary") == "true"'
+buffering = "streaming"
+plugins = ["ip_guard", "rate_guard", "canary_tag", "std_headers", "compliance_audit"]
+escaper = "api_pool"
+mirror = { escaper = "shadow_pool", sample_rate = 1.0 }
+
+[routes.default_api]
+listener = "http_8080"
+tenant = "commerce"
+path_prefix = "/"
+priority = 10
+buffering = "buffered"
+plugins = ["ip_guard", "rate_guard", "std_headers", "compliance_audit"]
+escaper = "api_pool"
+mirror = { escaper = "shadow_pool", sample_rate = 0.2 }
+fallback = { status = 503, content_type = "application/json", body = '{"error":"service degraded"}' }

@@ -1,0 +1,13 @@
+[package]
+name = "ferry-expr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ferry-core.workspace = true
+ipnet.workspace = true
+regex.workspace = true
+
+[dev-dependencies]
+http.workspace = true
