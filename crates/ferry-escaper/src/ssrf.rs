@@ -42,7 +42,12 @@ pub async fn resolve_and_verify_target(
     port: u16,
     block_private_ips: bool,
 ) -> Result<SocketAddr, ProxyError> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    let clean_host = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+
+    if let Ok(ip) = clean_host.parse::<IpAddr>() {
         if block_private_ips && is_private_or_metadata_ip(ip) {
             return Err(ProxyError::Forbidden(format!(
                 "anti-SSRF blocked private/metadata target IP {ip}"
@@ -51,7 +56,7 @@ pub async fn resolve_and_verify_target(
         return Ok(SocketAddr::new(ip, port));
     }
 
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean_host, port))
         .await
         .map_err(|e| ProxyError::UpstreamConnect {
             target: format!("{host}:{port}"),

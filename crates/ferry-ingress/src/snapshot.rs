@@ -1,10 +1,11 @@
+use ferry_cache::{CacheSpec, Singleflight, TieredCache};
 use ferry_config::validate::parse_cidr_or_ip;
 use ferry_config::{
-    validate_config, FallbackConfig, FerryConfig, MirrorConfig, TimeoutConfig,
+    validate_config, FallbackConfig, FerryConfig, MirrorConfig, RouteCacheConfig, TimeoutConfig,
 };
-use ferry_core::{BufferingMode, ClientInfo, GeoInfo, ProxyError, RequestContext};
+use ferry_core::{AtomicPosture, BufferingMode, ClientInfo, GeoInfo, ProxyError, RequestContext};
 use ferry_expr::Condition;
-use ferry_plugin::{build_plugin, HttpPlugin};
+use ferry_plugin::{build_plugin_with_posture, HttpPlugin};
 use ferry_router::{
     country_to_region, CidrMatcher, DomainMatcher, GeoResolver, MatchOutcome, PathRouter, TraceStep,
 };
@@ -50,6 +51,7 @@ pub struct CompiledRoute {
     pub plugins: Vec<Arc<dyn HttpPlugin>>,
     pub upstream_name: String,
     pub upstream: Upstream,
+    pub cache: Option<(RouteCacheConfig, Arc<TieredCache>)>,
     pub mirror: Option<(MirrorConfig, Upstream)>,
     pub fallback: Option<FallbackConfig>,
 }
@@ -64,6 +66,8 @@ pub struct CompiledIngressSnapshot {
     pub routes_by_listener: BTreeMap<String, Vec<Arc<CompiledRoute>>>,
     path_index_by_listener: BTreeMap<String, PathRouter<usize>>,
     pub upstreams: BTreeMap<String, Upstream>,
+    pub caches: BTreeMap<String, Arc<TieredCache>>,
+    pub singleflight: Arc<Singleflight>,
     pub tls_acceptors: BTreeMap<String, TlsAcceptor>,
 }
 
@@ -111,7 +115,14 @@ fn default_ip() -> String {
 }
 
 impl CompiledIngressSnapshot {
-    pub fn compile(mut cfg: FerryConfig) -> Result<Self, ProxyError> {
+    pub fn compile(cfg: FerryConfig) -> Result<Self, ProxyError> {
+        Self::compile_with_posture(cfg, Arc::new(AtomicPosture::default()))
+    }
+
+    pub fn compile_with_posture(
+        mut cfg: FerryConfig,
+        posture: Arc<AtomicPosture>,
+    ) -> Result<Self, ProxyError> {
         cfg.normalize();
         validate_config(&cfg)?;
 
@@ -166,13 +177,31 @@ impl CompiledIngressSnapshot {
 
         let mut plugins_map = BTreeMap::new();
         for (name, pcfg) in &cfg.plugins {
-            plugins_map.insert(name.clone(), build_plugin(name, pcfg)?);
+            plugins_map.insert(
+                name.clone(),
+                build_plugin_with_posture(name, pcfg, Arc::clone(&posture))?,
+            );
         }
 
         let mut upstreams = BTreeMap::new();
         for (name, ucfg) in &cfg.upstreams {
             upstreams.insert(name.clone(), Upstream::from_config(name, ucfg)?);
         }
+
+        let mut caches = BTreeMap::new();
+        for (name, scfg) in &cfg.storages {
+            caches.insert(
+                name.clone(),
+                Arc::new(TieredCache::new(CacheSpec {
+                    memory_max_bytes: scfg.memory_max_mb * 1024 * 1024,
+                    max_object_bytes: scfg.max_object_kb * 1024,
+                    disk_dir: scfg.disk_dir.as_ref().map(std::path::PathBuf::from),
+                    default_ttl_secs: scfg.default_ttl_secs,
+                    stale_while_revalidate_secs: scfg.stale_while_revalidate_secs,
+                })),
+            );
+        }
+        let singleflight = Singleflight::new();
 
         let mut tls_acceptors = BTreeMap::new();
         for (lname, lcfg) in &cfg.listeners {
@@ -204,6 +233,10 @@ impl CompiledIngressSnapshot {
                 .mirror
                 .as_ref()
                 .and_then(|m| upstreams.get(&m.upstream).map(|u| (m.clone(), u.clone())));
+            let cache = rcfg
+                .cache
+                .as_ref()
+                .and_then(|c| caches.get(&c.storage).map(|store| (c.clone(), Arc::clone(store))));
 
             let mut host_matcher = DomainMatcher::new();
             for h in &rcfg.hosts {
@@ -245,6 +278,7 @@ impl CompiledIngressSnapshot {
                     plugins,
                     upstream_name: rcfg.upstream.clone(),
                     upstream,
+                    cache,
                     mirror,
                     fallback: rcfg.fallback.clone(),
                 }));
@@ -291,6 +325,8 @@ impl CompiledIngressSnapshot {
             routes_by_listener,
             path_index_by_listener,
             upstreams,
+            caches,
+            singleflight,
             tls_acceptors,
         })
     }

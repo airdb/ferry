@@ -16,6 +16,15 @@ upstream_connect_secs = 3
 upstream_first_byte_secs = 30
 upstream_read_secs = 60
 
+[audit]
+enabled = true
+ingress_upstream_audit = true
+egress_departure_stats = true
+output_file = "/var/log/ferry/audit.jsonl"
+redact_headers = ["authorization", "cookie", "set-cookie", "x-api-key"]
+hash_chain = true
+icap_fail_mode = "open"
+
 # ==============================================================================
 # SHARED PLUGINS
 # ==============================================================================
@@ -151,9 +160,11 @@ connect_timeout_secs = 10
 [egress.policies.public_apis]
 listener = "corp_proxy"
 priority = 10
-allow_domains = ["*.github.com", "*.openai.com", "*.anthropic.com", "example.com"]
+# Explicit allowlist (omit or set ["*"] to allow any IPv4/IPv6/domain; *.domain matches apex too)
+allow_domains = ["*.github.com", "*.openai.com", "*.ifconfig.io", "example.com"]
 deny_domains = ["evil.example.com"]
-allow_ports = [80, 443]
+allow_ports = []
+# Anti-SSRF guard blocks cloud metadata (169.254.169.254) & private LAN; set false if internal IPs should also pass
 block_private_ips = true
 plugins = ["rate_guard", "compliance_audit"]
 escaper = "direct_internet"

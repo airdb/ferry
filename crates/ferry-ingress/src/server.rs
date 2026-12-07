@@ -1,6 +1,9 @@
 use crate::snapshot::{CompiledIngressSnapshot, CompiledRoute};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
+use ferry_audit::{AuditDecision, AuditEngine};
+use ferry_cache::singleflight::CoalesceRole;
+use ferry_cache::CacheLookup;
 use ferry_core::{
     BufferingMode, ClientInfo, IpSource, MetricsStore, PluginAction, ProxyError, RequestContext,
     SimpleResponse,
@@ -28,6 +31,7 @@ type ProxyBody = BoxBody<Bytes, hyper::Error>;
 
 pub struct IngressServer {
     snapshot: Arc<ArcSwap<CompiledIngressSnapshot>>,
+    audit: Arc<ArcSwap<AuditEngine>>,
     metrics: Arc<MetricsStore>,
     hc_handles: Mutex<Vec<JoinHandle<()>>>,
     mirror_in_flight: Arc<AtomicUsize>,
@@ -36,10 +40,12 @@ pub struct IngressServer {
 impl IngressServer {
     pub fn new(
         snapshot: Arc<ArcSwap<CompiledIngressSnapshot>>,
+        audit: Arc<ArcSwap<AuditEngine>>,
         metrics: Arc<MetricsStore>,
     ) -> Arc<Self> {
         let srv = Arc::new(Self {
             snapshot,
+            audit,
             metrics,
             hc_handles: Mutex::new(Vec::new()),
             mirror_in_flight: Arc::new(AtomicUsize::new(0)),
@@ -273,7 +279,11 @@ impl IngressServer {
                     }
                     sresp.headers = ctx.response_headers.clone();
                     ctx.bytes_out = sresp.body.len() as u64;
-                    let blocked = if sresp.status.as_u16() >= 400 {
+                    let is_honeypot = ctx.has_tag("honeypot:hit");
+                    if is_honeypot {
+                        self.metrics.inc_honeypot_hit();
+                    }
+                    let blocked = if is_honeypot || sresp.status.as_u16() >= 400 {
                         Some(ctx.audit_verdict.as_str())
                     } else {
                         None
@@ -284,6 +294,49 @@ impl IngressServer {
                 Err(err) => {
                     let resp = self.handle_error(&route, &mut ctx, err).await;
                     return Ok(resp);
+                }
+            }
+        }
+
+        // Hook 3: Multi-tier Cache Lookup + Singleflight Coalescing (GET/HEAD only)
+        let mut cache_key_opt: Option<String> = None;
+        let mut _coalesce_guard = None;
+        if let Some((ccfg, cache_store)) = &route.cache {
+            if matches!(ctx.method.as_str(), "GET" | "HEAD") {
+                let ckey = format!("{}:{}:{}", ctx.method, ctx.host, ctx.full_uri_path());
+                match cache_store.get(&ckey) {
+                    CacheLookup::Hit(entry) => {
+                        ctx.cache_status = "HIT".into();
+                        return Ok(self.serve_cached(&route, &mut ctx, entry, "HIT").await);
+                    }
+                    CacheLookup::Stale(entry) => {
+                        ctx.cache_status = "STALE".into();
+                        return Ok(self.serve_cached(&route, &mut ctx, entry, "STALE").await);
+                    }
+                    CacheLookup::Miss => {
+                        if ccfg.coalesce {
+                            match snap.singleflight.acquire(&ckey) {
+                                CoalesceRole::Leader(guard) => {
+                                    _coalesce_guard = Some(guard);
+                                }
+                                CoalesceRole::Waiter(notify) => {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(5),
+                                        notify.notified(),
+                                    )
+                                    .await;
+                                    if let CacheLookup::Hit(entry) = cache_store.get(&ckey) {
+                                        ctx.cache_status = "HIT".into();
+                                        return Ok(self
+                                            .serve_cached(&route, &mut ctx, entry, "HIT")
+                                            .await);
+                                    }
+                                }
+                            }
+                        }
+                        ctx.cache_status = "MISS".into();
+                        cache_key_opt = Some(ckey);
+                    }
                 }
             }
         }
@@ -345,6 +398,19 @@ impl IngressServer {
                     }
                 };
                 ctx.bytes_in = req_body_bytes.len() as u64;
+
+                // Ferry Audit Hook: Ingress traffic entering Upstream::Pool is audited immediately
+                let audit_engine = self.audit.load_full();
+                if let AuditDecision::Block(sresp) = audit_engine
+                    .audit_ingress_upstream(&ctx, &route.upstream_name, Some(&req_body_bytes))
+                    .await
+                {
+                    ctx.audit_verdict = "AUDIT_BLOCK".into();
+                    ctx.response_status = Some(sresp.status);
+                    ctx.bytes_out = sresp.body.len() as u64;
+                    self.finish_logging(&route, &ctx, Some("ferry_audit")).await;
+                    return Ok(simple_to_hyper(sresp));
+                }
 
                 // Optional async fire-and-forget Traffic Mirror
                 if let Some((mcfg, Upstream::Pool(mirror_pool))) = &route.mirror {
@@ -428,10 +494,37 @@ impl IngressServer {
                                         }
                                     };
                                     ctx.bytes_out = bytes.len() as u64;
+                                    // Store eligible 200 OK responses into multi-tier cache
+                                    if let (Some(ckey), Some((ccfg, cache_store))) =
+                                        (&cache_key_opt, &route.cache)
+                                    {
+                                        if parts.status == StatusCode::OK {
+                                            let mut hdr_map = std::collections::BTreeMap::new();
+                                            for (k, v) in &parts.headers {
+                                                if let Ok(vs) = v.to_str() {
+                                                    hdr_map.insert(k.as_str().to_string(), vs.to_string());
+                                                }
+                                            }
+                                            cache_store.put(
+                                                ckey.clone(),
+                                                parts.status.as_u16(),
+                                                hdr_map,
+                                                bytes.clone(),
+                                                ccfg.ttl_secs,
+                                                ccfg.stale_while_revalidate_secs,
+                                            );
+                                        }
+                                    }
                                     self.finish_logging(&route, &ctx, None).await;
                                     let mut rebuilt =
                                         Response::from_parts(parts, full_body(bytes));
                                     rebuilt.headers_mut().remove(header::TRANSFER_ENCODING);
+                                    if cache_key_opt.is_some() {
+                                        rebuilt.headers_mut().insert(
+                                            HeaderName::from_static("x-cache-status"),
+                                            HeaderValue::from_static("MISS"),
+                                        );
+                                    }
                                     rebuilt
                                 }
                             };
@@ -458,6 +551,41 @@ impl IngressServer {
         };
 
         Ok(final_resp)
+    }
+
+    async fn serve_cached(
+        &self,
+        route: &CompiledRoute,
+        ctx: &mut RequestContext,
+        entry: ferry_cache::CacheEntry,
+        cache_tag: &'static str,
+    ) -> Response<ProxyBody> {
+        let status = StatusCode::from_u16(entry.status).unwrap_or(StatusCode::OK);
+        let mut sresp = SimpleResponse::new(status, entry.body);
+        sresp.headers.clear();
+        for (k, v) in &entry.headers {
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                sresp.headers.insert(hn, hv);
+            }
+        }
+        sresp.headers.insert(
+            HeaderName::from_static("x-cache-status"),
+            HeaderValue::from_static(cache_tag),
+        );
+        ctx.response_status = Some(sresp.status);
+        ctx.response_headers = sresp.headers.clone();
+        for rp in &route.plugins {
+            if rp.matches(ctx) {
+                let _ = rp.on_response_filter(ctx).await;
+            }
+        }
+        sresp.headers = ctx.response_headers.clone();
+        ctx.bytes_out = sresp.body.len() as u64;
+        self.finish_logging(route, ctx, None).await;
+        simple_to_hyper(sresp)
     }
 
     async fn handle_error(

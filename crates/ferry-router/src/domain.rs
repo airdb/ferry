@@ -137,9 +137,14 @@ impl<T> DomainMatcher<T> {
 
 pub fn normalize_host(host: &str) -> String {
     let trimmed = host.trim();
-    let without_port = if trimmed.starts_with('[') {
+    let without_port = if let Some(rest) = trimmed.strip_prefix('[') {
+        // Bracketed IPv6 literal, e.g. `[2606:4700:4700::1111]:443` or `[::1]`
+        rest.split(']').next().unwrap_or(rest)
+    } else if trimmed.matches(':').count() > 1 {
+        // Unbracketed IPv6 literal, e.g. `2606:4700:4700::1111` or `::1`
         trimmed
     } else {
+        // Domain or IPv4 with optional `:port`
         trimmed.split(':').next().unwrap_or(trimmed)
     };
     without_port.trim_end_matches('.').to_ascii_lowercase()
@@ -185,5 +190,22 @@ mod tests {
         }
         assert_eq!(m.lookup("svc-9876.prod.internal"), Some(&9876));
         assert_eq!(m.lookup("missing.prod.internal"), None);
+    }
+
+    #[test]
+    fn test_domain_trie_allows_any_ipv4_ipv6_and_domain() {
+        let mut m = DomainMatcher::with_wildcard_apex();
+        m.insert("*", ());
+        assert!(m.matches("ifconfig.io"));
+        assert!(m.matches("1.1.1.1"));
+        assert!(m.matches("1.1.1.1:80"));
+        assert!(m.matches("2606:4700:4700::1111"));
+        assert!(m.matches("[2606:4700:4700::1111]:443"));
+
+        let mut exact_v6 = DomainMatcher::with_wildcard_apex();
+        exact_v6.insert("2606:4700:4700::1111", ());
+        assert!(exact_v6.matches("[2606:4700:4700::1111]:443"));
+        assert!(exact_v6.matches("2606:4700:4700::1111"));
+        assert!(!exact_v6.matches("2606:4700:4700::1001"));
     }
 }

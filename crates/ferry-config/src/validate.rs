@@ -108,6 +108,14 @@ pub fn validate_config(cfg: &FerryConfig) -> Result<(), ProxyError> {
                 ProxyError::Config(format!("route '{rname}' invalid condition: {e}"))
             })?;
         }
+        if let Some(cache) = &route.cache {
+            if !cfg.storages.contains_key(&cache.storage) {
+                return Err(ProxyError::Config(format!(
+                    "route '{rname}' cache references unknown storage '{}'",
+                    cache.storage
+                )));
+            }
+        }
         if let Some(mirror) = &route.mirror {
             if !cfg.upstreams.contains_key(&mirror.upstream) {
                 return Err(ProxyError::Config(format!(
@@ -270,6 +278,34 @@ fn validate_plugin(name: &str, plugin: &PluginConfig) -> Result<(), ProxyError> 
         }
         PluginConfig::Tag { condition, .. } => condition,
         PluginConfig::AuditLog { condition, .. } => condition,
+        PluginConfig::Waf {
+            condition, mode, ..
+        } => {
+            if !matches!(mode.as_str(), "block" | "log_only" | "challenge") {
+                return Err(ProxyError::Config(format!(
+                    "plugin '{name}' unsupported waf mode '{mode}'"
+                )));
+            }
+            condition
+        }
+        PluginConfig::Honeypot {
+            condition,
+            trap_paths,
+            status_code,
+            ..
+        } => {
+            if trap_paths.is_empty() {
+                return Err(ProxyError::Config(format!(
+                    "plugin '{name}' honeypot trap_paths cannot be empty"
+                )));
+            }
+            if !(100..=599).contains(status_code) {
+                return Err(ProxyError::Config(format!(
+                    "plugin '{name}' honeypot invalid status_code {status_code}"
+                )));
+            }
+            condition
+        }
     };
 
     if let Some(cond) = cond_opt {

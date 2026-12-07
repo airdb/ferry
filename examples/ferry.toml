@@ -26,6 +26,19 @@ cidrs = [
 ]
 
 # ==============================================================================
+# COMPLIANCE AUDIT & EGRESS DEPARTURE ACCOUNTING (ferry-audit)
+# - Ingress: audited immediately upon entering Upstream::Pool
+# - Egress:  counted & logged whenever departing via ferry-escaper
+# ==============================================================================
+[audit]
+enabled = true
+ingress_upstream_audit = true
+egress_departure_stats = true
+redact_headers = ["authorization", "cookie", "set-cookie", "x-api-key"]
+hash_chain = true
+icap_fail_mode = "open"
+
+# ==============================================================================
 # SHARED PLUGINS (usable by both Ingress routes and Egress policies)
 # ==============================================================================
 [plugins.ip_guard]
@@ -59,6 +72,30 @@ category = "audit_log"
 redact_headers = ["authorization", "cookie", "x-api-key"]
 hash_chain = true
 
+[plugins.waf_crs]
+category = "waf"
+mode = "block"               # block | log_only | challenge
+anomaly_threshold = 5
+auto_ban_hits = 3
+auto_ban_ttl_secs = 600
+firewall_socket = "/tmp/ferry-fw.sock"
+
+[plugins.honeypot_trap]
+category = "honeypot"
+trap_paths = ["/.env", "/.git/config", "/actuator/env", "/wp-config.php", "/phpinfo.php"]
+canary_token = "FERRY-CANARY-2026-REDTEAM"
+tarpit_delay_ms = 600
+status_code = 200
+
+# ==============================================================================
+# MULTI-TIER CACHE STORAGE (L1 Memory + L2 Disk + Singleflight + SWR)
+# ==============================================================================
+[storages.tier_default]
+memory_max_mb = 64
+max_object_kb = 4096
+default_ttl_secs = 60
+stale_while_revalidate_secs = 30
+
 # ==============================================================================
 # INGRESS DOMAIN (Reverse Proxy / CDN / API Gateway -> ferry-upstream)
 # ==============================================================================
@@ -74,6 +111,12 @@ hosts = ["api.example.com", "*.shop.example.com"]
 trusted_proxies = ["127.0.0.1/32", "10.0.0.0/8"]
 trusted_user_header = "x-auth-user"
 trusted_groups_header = "x-auth-groups"
+
+[ingress.upstreams.not_found_default]
+type = "direct_response"
+status = 404
+content_type = "application/json; charset=utf-8"
+body = '{"error":"not found"}'
 
 [ingress.upstreams.health_ok]
 type = "direct_response"
@@ -158,9 +201,17 @@ hosts = ["api.example.com"]
 path_prefix = "/v1/"
 priority = 10
 buffering = "buffered"
-plugins = ["ip_guard", "rate_guard", "std_headers", "compliance_audit"]
+plugins = ["ip_guard", "waf_crs", "rate_guard", "std_headers", "compliance_audit"]
 upstream = "api_pool"
+cache = { storage = "tier_default", ttl_secs = 60, stale_while_revalidate_secs = 30, coalesce = true }
 fallback = { status = 503, content_type = "application/json", body = '{"error":"service degraded"}' }
+
+[ingress.routes.deception_surface]
+listener = "http_8080"
+path_prefix = "/"
+priority = 1
+plugins = ["honeypot_trap", "waf_crs"]
+upstream = "not_found_default"
 
 # ==============================================================================
 # EGRESS DOMAIN (Outbound Forward Proxy + Anti-SSRF -> ferry-escaper)
@@ -177,8 +228,10 @@ connect_timeout_secs = 10
 [egress.policies.outbound_allowlist]
 listener = "corp_proxy"
 priority = 10
-allow_domains = ["*.github.com", "*.openai.com", "example.com"]
-allow_ports = [80, 443]
+# Explicit allowlist (omit or set ["*"] to allow any IPv4/IPv6/domain; *.domain matches apex too)
+allow_domains = ["*.github.com", "*.openai.com", "*.ifconfig.io", "example.com"]
+allow_ports = []
+# Anti-SSRF guard blocks cloud metadata (169.254.169.254) & private LAN; set false if internal IPs should also pass
 block_private_ips = true
 plugins = ["rate_guard", "compliance_audit"]
 escaper = "direct_default"

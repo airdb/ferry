@@ -1,15 +1,17 @@
 pub mod audit_log;
 pub mod auth;
 pub mod headers;
+pub mod honeypot;
 pub mod ip_acl;
 pub mod rate_limit;
 pub mod rewrite;
 pub mod tag;
+pub mod waf;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use ferry_config::PluginConfig;
-use ferry_core::{PluginAction, ProxyError, RequestContext, SimpleResponse};
+use ferry_core::{AtomicPosture, PluginAction, ProxyError, RequestContext, SimpleResponse};
 use ferry_expr::Condition;
 use std::sync::Arc;
 
@@ -70,6 +72,14 @@ pub trait HttpPlugin: Send + Sync {
 }
 
 pub fn build_plugin(name: &str, cfg: &PluginConfig) -> Result<Arc<dyn HttpPlugin>, ProxyError> {
+    build_plugin_with_posture(name, cfg, Arc::new(AtomicPosture::default()))
+}
+
+pub fn build_plugin_with_posture(
+    name: &str,
+    cfg: &PluginConfig,
+    posture: Arc<AtomicPosture>,
+) -> Result<Arc<dyn HttpPlugin>, ProxyError> {
     match cfg {
         PluginConfig::IpAcl {
             condition,
@@ -186,6 +196,40 @@ pub fn build_plugin(name: &str, cfg: &PluginConfig) -> Result<Arc<dyn HttpPlugin
             output_file.clone(),
             redact_headers.clone(),
             *hash_chain,
+        )?)),
+        PluginConfig::Waf {
+            condition,
+            mode,
+            anomaly_threshold,
+            auto_ban_hits,
+            auto_ban_ttl_secs,
+            firewall_socket,
+            max_inspect_body_bytes,
+        } => Ok(Arc::new(waf::WafPlugin::new(
+            name,
+            condition.as_deref(),
+            mode,
+            *anomaly_threshold,
+            *auto_ban_hits,
+            *auto_ban_ttl_secs,
+            firewall_socket.clone(),
+            *max_inspect_body_bytes,
+            posture,
+        )?)),
+        PluginConfig::Honeypot {
+            condition,
+            trap_paths,
+            canary_token,
+            tarpit_delay_ms,
+            status_code,
+        } => Ok(Arc::new(honeypot::HoneypotPlugin::new(
+            name,
+            condition.as_deref(),
+            trap_paths.clone(),
+            canary_token.clone(),
+            *tarpit_delay_ms,
+            *status_code,
+            posture,
         )?)),
     }
 }

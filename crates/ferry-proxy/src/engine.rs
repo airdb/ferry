@@ -1,7 +1,8 @@
 use crate::admin::handle_admin_request;
 use arc_swap::ArcSwap;
-use ferry_config::{FerryConfig, FileConfigStore};
-use ferry_core::{MetricsStore, ProxyError};
+use ferry_audit::{AuditEngine, AuditSpec, FailMode, IcapConfig};
+use ferry_config::{AuditConfig, FerryConfig, FileConfigStore};
+use ferry_core::{AtomicPosture, MetricsStore, ProxyError};
 use ferry_egress::{CompiledEgressSnapshot, EgressServer};
 use ferry_ingress::{CompiledIngressSnapshot, IngressServer};
 use hyper::service::service_fn;
@@ -14,33 +15,76 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+fn build_audit_engine(cfg: &AuditConfig, posture: Arc<AtomicPosture>) -> Arc<AuditEngine> {
+    let icap = cfg.icap.as_ref().map(|ic| IcapConfig {
+        addr: ic.addr.clone(),
+        service_uri: ic.service_uri.clone(),
+        preview_bytes: ic.preview_bytes,
+        timeout: Duration::from_millis(ic.timeout_ms.max(100)),
+    });
+    let icap_fail_mode = if cfg.icap_fail_mode.eq_ignore_ascii_case("closed") {
+        FailMode::Closed
+    } else {
+        FailMode::Open
+    };
+    Arc::new(AuditEngine::with_posture(
+        AuditSpec {
+            enabled: cfg.enabled,
+            ingress_upstream_audit: cfg.ingress_upstream_audit,
+            egress_departure_stats: cfg.egress_departure_stats,
+            output_file: cfg.output_file.clone(),
+            redact_headers: cfg.redact_headers.clone(),
+            hash_chain: cfg.hash_chain,
+            icap,
+            icap_fail_mode,
+        },
+        posture,
+    ))
+}
+
 pub struct FerryEngine {
     ingress_snapshot: Arc<ArcSwap<CompiledIngressSnapshot>>,
     egress_snapshot: Arc<ArcSwap<CompiledEgressSnapshot>>,
+    audit_engine: Arc<ArcSwap<AuditEngine>>,
     ingress_server: Arc<IngressServer>,
     egress_server: Arc<EgressServer>,
     metrics: Arc<MetricsStore>,
+    posture: Arc<AtomicPosture>,
 }
 
 impl FerryEngine {
     pub fn new(mut cfg: FerryConfig) -> Result<Arc<Self>, ProxyError> {
         cfg.normalize();
+        let posture = Arc::new(AtomicPosture::default());
+        let audit = build_audit_engine(&cfg.audit, Arc::clone(&posture));
         let egress_compiled = Arc::new(CompiledEgressSnapshot::compile(&cfg)?);
-        let ingress_compiled = Arc::new(CompiledIngressSnapshot::compile(cfg)?);
+        let ingress_compiled =
+            Arc::new(CompiledIngressSnapshot::compile_with_posture(cfg, Arc::clone(&posture))?);
 
         let metrics = Arc::new(MetricsStore::new());
         let ingress_snapshot = Arc::new(ArcSwap::from(ingress_compiled));
         let egress_snapshot = Arc::new(ArcSwap::from(egress_compiled));
+        let audit_engine = Arc::new(ArcSwap::from(audit));
 
-        let ingress_server = IngressServer::new(Arc::clone(&ingress_snapshot), Arc::clone(&metrics));
-        let egress_server = EgressServer::new(Arc::clone(&egress_snapshot), Arc::clone(&metrics));
+        let ingress_server = IngressServer::new(
+            Arc::clone(&ingress_snapshot),
+            Arc::clone(&audit_engine),
+            Arc::clone(&metrics),
+        );
+        let egress_server = EgressServer::new(
+            Arc::clone(&egress_snapshot),
+            Arc::clone(&audit_engine),
+            Arc::clone(&metrics),
+        );
 
         Ok(Arc::new(Self {
             ingress_snapshot,
             egress_snapshot,
+            audit_engine,
             ingress_server,
             egress_server,
             metrics,
+            posture,
         }))
     }
 
@@ -52,18 +96,31 @@ impl FerryEngine {
         self.egress_snapshot.load_full()
     }
 
+    pub fn audit(&self) -> Arc<AuditEngine> {
+        self.audit_engine.load_full()
+    }
+
     pub fn metrics(&self) -> &Arc<MetricsStore> {
         &self.metrics
     }
 
-    /// Atomic zero-downtime hot reload for both Ingress (`ferry-ingress`) and Egress (`ferry-egress`).
+    pub fn posture(&self) -> &Arc<AtomicPosture> {
+        &self.posture
+    }
+
+    /// Atomic zero-downtime hot reload for Ingress, Egress, and Audit Engine (preserving runtime SecurityPosture).
     pub fn reload_config(&self, mut new_cfg: FerryConfig) -> Result<(), ProxyError> {
         new_cfg.normalize();
+        let new_audit = build_audit_engine(&new_cfg.audit, Arc::clone(&self.posture));
         let egress_compiled = Arc::new(CompiledEgressSnapshot::compile(&new_cfg)?);
-        let ingress_compiled = Arc::new(CompiledIngressSnapshot::compile(new_cfg)?);
+        let ingress_compiled = Arc::new(CompiledIngressSnapshot::compile_with_posture(
+            new_cfg,
+            Arc::clone(&self.posture),
+        )?);
 
         self.ingress_snapshot.store(Arc::clone(&ingress_compiled));
         self.egress_snapshot.store(egress_compiled);
+        self.audit_engine.store(new_audit);
         self.ingress_server.restart_health_checkers();
         self.metrics.inc_reloads();
 

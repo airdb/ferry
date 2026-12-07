@@ -125,8 +125,13 @@ impl EgressEscaper {
                         }
                     })?;
 
+                    let connect_target = if dst_host.contains(':') && !dst_host.starts_with('[') {
+                        format!("[{dst_host}]:{dst_port}")
+                    } else {
+                        format!("{dst_host}:{dst_port}")
+                    };
                     let mut req = format!(
-                        "CONNECT {dst_host}:{dst_port} HTTP/1.1\r\nHost: {dst_host}:{dst_port}\r\n"
+                        "CONNECT {connect_target} HTTP/1.1\r\nHost: {connect_target}\r\n"
                     );
                     if let Some(auth) = proxy_auth_header {
                         req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));

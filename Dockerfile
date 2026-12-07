@@ -26,6 +26,9 @@ COPY crates/ferry-expr/Cargo.toml crates/ferry-expr/Cargo.toml
 COPY crates/ferry-router/Cargo.toml crates/ferry-router/Cargo.toml
 COPY crates/ferry-config/Cargo.toml crates/ferry-config/Cargo.toml
 COPY crates/ferry-ratelimit/Cargo.toml crates/ferry-ratelimit/Cargo.toml
+COPY crates/ferry-waf/Cargo.toml crates/ferry-waf/Cargo.toml
+COPY crates/ferry-cache/Cargo.toml crates/ferry-cache/Cargo.toml
+COPY crates/ferry-audit/Cargo.toml crates/ferry-audit/Cargo.toml
 COPY crates/ferry-upstream/Cargo.toml crates/ferry-upstream/Cargo.toml
 COPY crates/ferry-ingress/Cargo.toml crates/ferry-ingress/Cargo.toml
 COPY crates/ferry-escaper/Cargo.toml crates/ferry-escaper/Cargo.toml
@@ -35,6 +38,7 @@ COPY crates/ferry-egress/Cargo.toml crates/ferry-egress/Cargo.toml
 COPY crates/ferry-proxy/Cargo.toml crates/ferry-proxy/Cargo.toml
 COPY bin/ferry/Cargo.toml bin/ferry/Cargo.toml
 COPY bin/ferry-ctl/Cargo.toml bin/ferry-ctl/Cargo.toml
+COPY bin/ferry-fw/Cargo.toml bin/ferry-fw/Cargo.toml
 
 # Copy workspace source and compile static musl binaries
 COPY crates ./crates
@@ -51,6 +55,7 @@ RUN MUSL_TARGET="$(cat /tmp/musl_target)" \
     && mkdir -p /rootfs/usr/local/bin /rootfs/etc/ferry /rootfs/var/log/ferry /rootfs/var/cache/ferry /rootfs/etc/ssl/certs \
     && cp "target/${MUSL_TARGET}/release/ferry" /rootfs/usr/local/bin/ferry \
     && cp "target/${MUSL_TARGET}/release/ferry-ctl" /rootfs/usr/local/bin/ferry-ctl \
+    && cp "target/${MUSL_TARGET}/release/ferry-fw" /rootfs/usr/local/bin/ferry-fw \
     && cp /etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/ca-certificates.crt \
     && cp examples/ferry.toml /rootfs/etc/ferry/ferry.toml \
     && chmod 0777 /rootfs/var/log/ferry /rootfs/var/cache/ferry

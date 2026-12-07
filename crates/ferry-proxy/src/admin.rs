@@ -1,5 +1,6 @@
 use crate::engine::FerryEngine;
 use bytes::Bytes;
+use ferry_core::SecurityPosture;
 use ferry_egress::{EgressEscaper, EgressSimulateRequest};
 use ferry_ingress::{SimulateRequest, Upstream};
 use http::{header, HeaderValue, Method, Request, Response, StatusCode};
@@ -142,12 +143,14 @@ pub async fn handle_admin_request(
         }
         (Method::GET, "/api/health") => {
             let snap = engine.snapshot();
+            let posture = engine.posture().get();
             json_response(
                 StatusCode::OK,
                 &serde_json::json!({
                     "status": "ok",
                     "name": snap.config.basic.name,
                     "mode": snap.config.basic.mode,
+                    "security_posture": posture.as_str(),
                     "ingress_listeners": snap.config.listeners.len(),
                     "ingress_routes": snap.config.routes.len(),
                     "ingress_upstreams": snap.config.upstreams.len(),
@@ -157,12 +160,74 @@ pub async fn handle_admin_request(
                 }),
             )
         }
+        (Method::GET, "/api/security/posture") => {
+            let p = engine.posture().get();
+            json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "posture": p.as_str(),
+                    "level": p.as_u8(),
+                    "description": p.description(),
+                }),
+            )
+        }
+        (Method::POST, "/api/security/posture") => {
+            let bytes = match req.into_body().collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(e) => {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        &serde_json::json!({"error": format!("read body failed: {e}")}),
+                    )
+                }
+            };
+            #[derive(serde::Deserialize)]
+            struct PostureReq {
+                posture: String,
+            }
+            match serde_json::from_slice::<PostureReq>(&bytes) {
+                Ok(pr) => match SecurityPosture::parse_str(&pr.posture) {
+                    Some(next) => {
+                        let prev = engine.posture().set(next);
+                        tracing::warn!(
+                            previous = prev.as_str(),
+                            current = next.as_str(),
+                            "security posture switched via admin API"
+                        );
+                        json_response(
+                            StatusCode::OK,
+                            &serde_json::json!({
+                                "previous": prev.as_str(),
+                                "posture": next.as_str(),
+                                "level": next.as_u8(),
+                                "description": next.description(),
+                            }),
+                        )
+                    }
+                    None => json_response(
+                        StatusCode::BAD_REQUEST,
+                        &serde_json::json!({
+                            "error": format!("invalid posture '{}'; expected normal | alert | wartime | lockdown", pr.posture)
+                        }),
+                    ),
+                },
+                Err(e) => json_response(
+                    StatusCode::BAD_REQUEST,
+                    &serde_json::json!({"error": format!("invalid json: {e}")}),
+                ),
+            }
+        }
         (Method::GET, "/api/metrics/realtime") => {
             let m = engine.metrics().snapshot();
             json_response(StatusCode::OK, &m)
         }
         (Method::GET, "/metrics") => {
-            let prom = engine.metrics().render_prometheus();
+            let mut prom = engine.metrics().render_prometheus();
+            prom.push_str(&engine.audit().render_prometheus());
+            let posture = engine.posture().get();
+            prom.push_str("# HELP ferry_security_posture Active security posture (0=normal, 1=alert, 2=wartime, 3=lockdown)\n");
+            prom.push_str("# TYPE ferry_security_posture gauge\n");
+            prom.push_str(&format!("ferry_security_posture {}\n", posture.as_u8()));
             let mut resp = Response::new(Full::new(Bytes::from(prom)));
             *resp.status_mut() = StatusCode::OK;
             resp.headers_mut().insert(
@@ -170,6 +235,14 @@ pub async fn handle_admin_request(
                 HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
             );
             resp
+        }
+        (Method::GET, "/api/audit/stats") => {
+            let st = engine.audit().stats();
+            json_response(StatusCode::OK, &st)
+        }
+        (Method::GET, "/api/audit/recent") => {
+            let recs = engine.audit().recent_records(50);
+            json_response(StatusCode::OK, &recs)
         }
         (Method::GET, "/api/routes") => {
             let routes = collect_ingress_routes(&engine);
@@ -182,6 +255,59 @@ pub async fn handle_admin_request(
         (Method::GET, "/api/egress") => {
             let overview = collect_egress_overview(&engine);
             json_response(StatusCode::OK, &overview)
+        }
+        (Method::GET, "/api/cache/stats") => {
+            let snap = engine.snapshot();
+            let stats: BTreeMap<String, _> = snap
+                .caches
+                .iter()
+                .map(|(k, c)| (k.clone(), c.stats()))
+                .collect();
+            json_response(StatusCode::OK, &stats)
+        }
+        (Method::POST, "/api/cache/purge") => {
+            let bytes = match req.into_body().collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(e) => {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        &serde_json::json!({"error": format!("read body failed: {e}")}),
+                    )
+                }
+            };
+            #[derive(serde::Deserialize)]
+            struct PurgeReq {
+                storage: Option<String>,
+                key: Option<String>,
+                prefix: Option<String>,
+                #[serde(default)]
+                all: bool,
+            }
+            match serde_json::from_slice::<PurgeReq>(&bytes) {
+                Ok(pr) => {
+                    let snap = engine.snapshot();
+                    let mut purged = 0usize;
+                    for (name, cache) in &snap.caches {
+                        if let Some(target) = &pr.storage {
+                            if name != target {
+                                continue;
+                            }
+                        }
+                        if pr.all {
+                            purged += cache.purge_all();
+                        } else if let Some(k) = &pr.key {
+                            purged += cache.purge_exact(k);
+                        } else if let Some(p) = &pr.prefix {
+                            purged += cache.purge_prefix(p);
+                        }
+                    }
+                    json_response(StatusCode::OK, &serde_json::json!({"purged": purged}))
+                }
+                Err(e) => json_response(
+                    StatusCode::BAD_REQUEST,
+                    &serde_json::json!({"error": format!("invalid purge json: {e}")}),
+                ),
+            }
         }
         (Method::POST, "/api/simulate") | (Method::POST, "/api/ingress/simulate") => {
             let bytes = match req.into_body().collect().await {
@@ -454,8 +580,15 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     .tab { padding:7px 16px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--muted); cursor:pointer; font-size:13px; font-weight:600; text-decoration:none; }
     .tab.active-ingress { background:#1f6feb26; border-color:var(--accent); color:var(--accent); }
     .tab.active-egress { background:#a371f726; border-color:var(--purple); color:var(--purple); }
-    .meta { font-size:12px; color:var(--muted); display:flex; gap:14px; align-items:center; }
+    .meta { font-size:12px; color:var(--muted); display:flex; gap:14px; align-items:center; flex-wrap:wrap; }
     .meta a { color:var(--accent); text-decoration:none; }
+    .posture-bar { display:flex; gap:4px; align-items:center; background:var(--bg); padding:3px; border-radius:8px; border:1px solid var(--border); }
+    .posture-btn { padding:4px 9px; border-radius:6px; border:1px solid transparent; background:transparent; color:var(--muted); font-size:11px; font-weight:600; cursor:pointer; }
+    .posture-btn:hover { color:var(--fg); }
+    .posture-btn.p-normal { background:#3fb95026; border-color:var(--ok); color:var(--ok); }
+    .posture-btn.p-alert { background:#d2992226; border-color:var(--warn); color:var(--warn); }
+    .posture-btn.p-wartime { background:#f8514926; border-color:var(--err); color:var(--err); }
+    .posture-btn.p-lockdown { background:#da3633; border-color:#ff7b72; color:#fff; }
     main { padding:22px 24px; max-width:1440px; margin:0 auto; }
     .page { display:none; }
     .page.visible { display:block; }
@@ -493,6 +626,13 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
       </nav>
     </div>
     <div class="meta">
+      <div class="posture-bar" title="Red/Blue Security Posture (0ms atomic switch)">
+        <span style="font-size:11px;padding:0 5px;color:var(--muted)">Posture:</span>
+        <button id="p-normal" class="posture-btn" onclick="setPosture('normal')">Normal</button>
+        <button id="p-alert" class="posture-btn" onclick="setPosture('alert')">Alert</button>
+        <button id="p-wartime" class="posture-btn" onclick="setPosture('wartime')">Wartime</button>
+        <button id="p-lockdown" class="posture-btn" onclick="setPosture('lockdown')">Lockdown</button>
+      </div>
       <span id="nodeMeta">Loading...</span>
       <a href="/metrics" target="_blank">/metrics</a>
       <a href="/ping" target="_blank">/ping</a>
@@ -633,6 +773,7 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
 
       document.getElementById('nodeMeta').textContent =
         `${health.name} (${health.mode}) · Uptime ${m.uptime_secs}s`;
+      renderPosture(health.security_posture || 'normal');
 
       // ---- Render Ingress KPIs ----
       document.getElementById('ingress-kpis').innerHTML = [
@@ -641,6 +782,7 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
         ['2xx (15m)', m.s2xx, 'ok'],
         ['4xx / 5xx (15m)', `${m.s4xx} / ${m.s5xx}`, 'warn'],
         ['Blocked (15m)', m.blocked, 'err'],
+        ['Honeypot Hits', m.honeypot_hits || 0, 'purple'],
         ['P50 / P95 / P99', `${m.p50_ms} / ${m.p95_ms} / ${m.p99_ms} ms`, ''],
         ['Routes / Upstreams', `${ing.routes.length} / ${ing.upstreams.length}`, ''],
       ].map(([l,v,c]) => `<div class="card"><div class="label">${l}</div><div class="val ${c}">${v}</div></div>`).join('');
@@ -749,6 +891,25 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
         })
       });
       document.getElementById('esimOut').textContent = JSON.stringify(await res.json(), null, 2);
+    }
+
+    function renderPosture(active) {
+      for (const p of ['normal', 'alert', 'wartime', 'lockdown']) {
+        const el = document.getElementById('p-' + p);
+        if (el) el.className = 'posture-btn' + (p === active ? (' p-' + p) : '');
+      }
+    }
+
+    async function setPosture(next) {
+      const res = await fetch('/api/security/posture', {
+        method: 'POST',
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify({ posture: next })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        renderPosture(data.posture);
+      }
     }
 
     function quickEgress(host, port) {

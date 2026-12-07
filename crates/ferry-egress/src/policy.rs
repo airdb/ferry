@@ -208,6 +208,48 @@ impl CompiledEgressSnapshot {
             list.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.name.cmp(&b.name)));
         }
 
+        // Default rule: if an egress listener has no explicit policies, auto-register a catch-all
+        // policy allowing any IPv4, IPv6, and domain over direct internet (with Anti-SSRF enabled).
+        for lname in listeners.keys() {
+            let entry = policies_by_listener.entry(lname.clone()).or_default();
+            if entry.is_empty() {
+                let (esc_name, esc_arc) = escapers
+                    .iter()
+                    .find(|(_, e)| matches!(e.as_ref(), EgressEscaper::Direct { .. }))
+                    .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                    .unwrap_or_else(|| {
+                        let default_esc = Arc::new(EgressEscaper::Direct {
+                            bind_ip: None,
+                            connect_timeout: std::time::Duration::from_secs(10),
+                        });
+                        ("direct_default".to_string(), default_esc)
+                    });
+                let mut allow_matcher = DomainMatcher::with_wildcard_apex();
+                allow_matcher.insert("*", ());
+                entry.push(Arc::new(CompiledEgressPolicy {
+                    name: "default_allow_all".into(),
+                    listener: lname.clone(),
+                    priority: 0,
+                    allow_domains: vec!["*".into()],
+                    deny_domains: vec![],
+                    allow_matcher,
+                    deny_matcher: DomainMatcher::with_wildcard_apex(),
+                    allow_ports: vec![],
+                    block_private_ips: true,
+                    countries: vec![],
+                    exclude_countries: vec![],
+                    regions: vec![],
+                    users: vec![],
+                    groups: vec![],
+                    condition: None,
+                    plugins: vec![],
+                    plugin_names: vec![],
+                    escaper_name: esc_name,
+                    escaper: esc_arc,
+                }));
+            }
+        }
+
         Ok(Self {
             geo_resolver,
             listeners,
@@ -366,13 +408,17 @@ impl CompiledEgressSnapshot {
             }
         }
 
+        let clean_dst_host = req
+            .dst_host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
         let (result, trace) =
-            self.match_policy_with_trace(&listener, &req.dst_host, req.dst_port, &ctx);
+            self.match_policy_with_trace(&listener, clean_dst_host, req.dst_port, &ctx);
         match result {
             Ok(pol) => {
                 let ssrf_blocked = pol.block_private_ips
-                    && req
-                        .dst_host
+                    && clean_dst_host
                         .parse::<IpAddr>()
                         .map(is_private_or_metadata_ip)
                         .unwrap_or(false);
@@ -479,4 +525,53 @@ fn check_egress_geo_and_identity(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_egress_allows_any_ipv4_ipv6_and_domain() {
+        let raw = r#"
+[egress.listeners.proxy]
+addr = "127.0.0.1:3128"
+"#;
+        let cfg: FerryConfig = toml::from_str(raw).unwrap();
+        let snap = CompiledEgressSnapshot::compile(&cfg).unwrap();
+
+        for (host, port) in [
+            ("ifconfig.io", 80),
+            ("example.org", 8443),
+            ("1.1.1.1", 80),
+            ("2606:4700:4700::1111", 443),
+            ("[2606:4700:4700::1111]", 80),
+        ] {
+            let res = snap.simulate(&EgressSimulateRequest {
+                listener: None,
+                dst_host: host.into(),
+                dst_port: port,
+                client_ip: "127.0.0.1".into(),
+                country: None,
+                auth_user: None,
+                groups: vec![],
+            });
+            assert!(res.allowed, "expected {host}:{port} allowed, got: {}", res.reason);
+        }
+
+        // Anti-SSRF still blocks cloud metadata & loopback IPv6
+        for (host, port) in [("169.254.169.254", 80), ("[::1]", 80)] {
+            let res = snap.simulate(&EgressSimulateRequest {
+                listener: None,
+                dst_host: host.into(),
+                dst_port: port,
+                client_ip: "127.0.0.1".into(),
+                country: None,
+                auth_user: None,
+                groups: vec![],
+            });
+            assert!(!res.allowed);
+            assert!(res.ssrf_blocked);
+        }
+    }
 }

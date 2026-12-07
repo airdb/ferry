@@ -9,6 +9,9 @@ pub struct FerryConfig {
     /// GeoIP / Country / Macro-region mapping for multinational routing (by country / region)
     #[serde(default)]
     pub geo: GeoConfig,
+    /// Dedicated compliance audit & egress departure accounting (`ferry-audit`)
+    #[serde(default)]
+    pub audit: AuditConfig,
     /// Explicit Ingress section (optional; merged into top-level fields by `normalize()`)
     #[serde(default)]
     pub ingress: Option<IngressSection>,
@@ -27,7 +30,34 @@ pub struct FerryConfig {
     #[serde(default)]
     pub plugins: BTreeMap<String, PluginConfig>,
     #[serde(default)]
+    pub storages: BTreeMap<String, CacheStorageConfig>,
+    #[serde(default)]
     pub certificates: BTreeMap<String, CertificateConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheStorageConfig {
+    #[serde(default = "default_64")]
+    pub memory_max_mb: usize,
+    #[serde(default = "default_4096")]
+    pub max_object_kb: usize,
+    #[serde(default)]
+    pub disk_dir: Option<String>,
+    #[serde(default = "default_60")]
+    pub default_ttl_secs: u64,
+    #[serde(default = "default_30")]
+    pub stale_while_revalidate_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouteCacheConfig {
+    pub storage: String,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub stale_while_revalidate_secs: Option<u64>,
+    #[serde(default = "default_true")]
+    pub coalesce: bool,
 }
 
 impl FerryConfig {
@@ -52,6 +82,54 @@ impl FerryConfig {
             }
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Audit Ingress traffic as soon as it enters an Upstream pool
+    #[serde(default = "default_true")]
+    pub ingress_upstream_audit: bool,
+    /// Count & log Egress traffic whenever it departs through ferry-escaper
+    #[serde(default = "default_true")]
+    pub egress_departure_stats: bool,
+    #[serde(default)]
+    pub output_file: Option<String>,
+    #[serde(default = "default_redact_headers")]
+    pub redact_headers: Vec<String>,
+    #[serde(default = "default_true")]
+    pub hash_chain: bool,
+    #[serde(default)]
+    pub icap: Option<AuditIcapConfig>,
+    /// Failure policy when external ICAP server is unreachable: "open" | "closed"
+    #[serde(default = "default_fail_open")]
+    pub icap_fail_mode: String,
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ingress_upstream_audit: true,
+            egress_departure_stats: true,
+            output_file: None,
+            redact_headers: default_redact_headers(),
+            hash_chain: true,
+            icap: None,
+            icap_fail_mode: default_fail_open(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditIcapConfig {
+    pub addr: String,
+    pub service_uri: String,
+    #[serde(default = "default_4096")]
+    pub preview_bytes: usize,
+    #[serde(default = "default_2000")]
+    pub timeout_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -122,14 +200,14 @@ pub struct EgressPolicyConfig {
     pub listener: String,
     #[serde(default)]
     pub priority: i32,
-    /// Target domain allowlist (exact, `*.domain.com`, or `*`)
-    #[serde(default)]
+    /// Target domain/IP allowlist (exact, `*.domain.com`, or `*` for any IPv4/IPv6/domain; default `["*"]`)
+    #[serde(default = "default_egress_allow_domains")]
     pub allow_domains: Vec<String>,
-    /// Target domain denylist (evaluated before allow_domains)
+    /// Target domain/IP denylist (evaluated before allow_domains)
     #[serde(default)]
     pub deny_domains: Vec<String>,
-    /// Allowed destination ports (default `[80, 443]` when empty)
-    #[serde(default = "default_egress_ports")]
+    /// Allowed destination ports (empty = allow all ports)
+    #[serde(default)]
     pub allow_ports: Vec<u16>,
     /// Anti-SSRF guard: block connections whose resolved IP is loopback/RFC1918/link-local/metadata
     #[serde(default = "default_true")]
@@ -313,6 +391,8 @@ pub struct RouteConfig {
     pub plugins: Vec<String>,
     #[serde(alias = "escaper")]
     pub upstream: String,
+    #[serde(default)]
+    pub cache: Option<RouteCacheConfig>,
     #[serde(default)]
     pub mirror: Option<MirrorConfig>,
     #[serde(default)]
@@ -546,6 +626,38 @@ pub enum PluginConfig {
         #[serde(default = "default_true")]
         hash_chain: bool,
     },
+    Waf {
+        #[serde(default)]
+        condition: Option<String>,
+        /// Mode: block | log_only | challenge
+        #[serde(default = "default_waf_mode")]
+        mode: String,
+        #[serde(default = "default_5_u32")]
+        anomaly_threshold: u32,
+        #[serde(default = "default_3_u32")]
+        auto_ban_hits: u32,
+        #[serde(default = "default_600")]
+        auto_ban_ttl_secs: u64,
+        #[serde(default)]
+        firewall_socket: Option<String>,
+        #[serde(default = "default_1mb")]
+        max_inspect_body_bytes: usize,
+    },
+    Honeypot {
+        #[serde(default)]
+        condition: Option<String>,
+        /// Decoy probe paths (e.g. ["/.env", "/.git/config", "/actuator/env", "/wp-config.php"])
+        #[serde(default = "default_honeypot_paths")]
+        trap_paths: Vec<String>,
+        /// Canary token embedded in decoy credentials for Blue Team attribution
+        #[serde(default = "default_canary_token")]
+        canary_token: String,
+        /// Artificial Tarpit delay in milliseconds (automatically doubled in Wartime/Lockdown)
+        #[serde(default = "default_tarpit_ms")]
+        tarpit_delay_ms: u64,
+        #[serde(default = "default_200")]
+        status_code: u16,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -624,11 +736,38 @@ fn default_max_entries() -> usize {
 fn default_egress_protocol() -> String {
     "http_connect".into()
 }
-fn default_egress_ports() -> Vec<u16> {
-    vec![80, 443]
+fn default_egress_allow_domains() -> Vec<String> {
+    vec!["*".into()]
 }
 fn default_egress_deny_msg() -> String {
     "Egress target blocked by policy".into()
+}
+fn default_waf_mode() -> String {
+    "block".into()
+}
+fn default_3_u32() -> u32 {
+    3
+}
+fn default_5_u32() -> u32 {
+    5
+}
+fn default_64() -> usize {
+    64
+}
+fn default_4096() -> usize {
+    4096
+}
+fn default_600() -> u64 {
+    600
+}
+fn default_1mb() -> usize {
+    1024 * 1024
+}
+fn default_fail_open() -> String {
+    "open".into()
+}
+fn default_2000() -> u64 {
+    2000
 }
 fn default_realm() -> String {
     "Ferry".into()
@@ -685,4 +824,19 @@ fn default_403() -> u16 {
 }
 fn default_503() -> u16 {
     503
+}
+fn default_honeypot_paths() -> Vec<String> {
+    vec![
+        "/.env".into(),
+        "/.git/config".into(),
+        "/actuator/env".into(),
+        "/wp-config.php".into(),
+        "/phpinfo.php".into(),
+    ]
+}
+fn default_canary_token() -> String {
+    "FERRY-CANARY-DECOY-TOKEN".into()
+}
+fn default_tarpit_ms() -> u64 {
+    800
 }

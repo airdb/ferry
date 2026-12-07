@@ -15,6 +15,7 @@ ferry-core.workspace = true
 ferry-expr.workspace = true
 ferry-ratelimit.workspace = true
 ferry-router.workspace = true
+ferry-waf.workspace = true
 hmac.workspace = true
 http.workspace = true
 ipnet.workspace = true

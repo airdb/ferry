@@ -6,6 +6,9 @@ members = [
     "crates/ferry-router",
     "crates/ferry-config",
     "crates/ferry-ratelimit",
+    "crates/ferry-waf",
+    "crates/ferry-cache",
+    "crates/ferry-audit",
     "crates/ferry-upstream",
     "crates/ferry-ingress",
     "crates/ferry-escaper",
@@ -15,6 +18,7 @@ members = [
     "crates/ferry-proxy",
     "bin/ferry",
     "bin/ferry-ctl",
+    "bin/ferry-fw",
 ]
 
 [workspace.package]
@@ -58,6 +62,9 @@ ferry-expr = { path = "crates/ferry-expr" }
 ferry-router = { path = "crates/ferry-router" }
 ferry-config = { path = "crates/ferry-config" }
 ferry-ratelimit = { path = "crates/ferry-ratelimit" }
+ferry-waf = { path = "crates/ferry-waf" }
+ferry-cache = { path = "crates/ferry-cache" }
+ferry-audit = { path = "crates/ferry-audit" }
 ferry-upstream = { path = "crates/ferry-upstream" }
 ferry-ingress = { path = "crates/ferry-ingress" }
 ferry-escaper = { path = "crates/ferry-escaper" }

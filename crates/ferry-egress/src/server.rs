@@ -3,6 +3,7 @@ use arc_swap::ArcSwap;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use bytes::Bytes;
+use ferry_audit::AuditEngine;
 use ferry_core::{
     ClientInfo, MetricsStore, PluginAction, ProxyError, RequestContext, SimpleResponse,
     TrafficDirection,
@@ -24,15 +25,21 @@ type ProxyBody = BoxBody<Bytes, hyper::Error>;
 
 pub struct EgressServer {
     snapshot: Arc<ArcSwap<CompiledEgressSnapshot>>,
+    audit: Arc<ArcSwap<AuditEngine>>,
     metrics: Arc<MetricsStore>,
 }
 
 impl EgressServer {
     pub fn new(
         snapshot: Arc<ArcSwap<CompiledEgressSnapshot>>,
+        audit: Arc<ArcSwap<AuditEngine>>,
         metrics: Arc<MetricsStore>,
     ) -> Arc<Self> {
-        Arc::new(Self { snapshot, metrics })
+        Arc::new(Self {
+            snapshot,
+            audit,
+            metrics,
+        })
     }
 
     pub fn spawn_listeners(
@@ -120,8 +127,9 @@ impl EgressServer {
             }
         };
 
+        let target_authority = format_host_port(&dst_host, dst_port);
         let path = if method == Method::CONNECT {
-            format!("{dst_host}:{dst_port}")
+            target_authority.clone()
         } else {
             req.uri().path().to_string()
         };
@@ -138,7 +146,7 @@ impl EgressServer {
                 "http"
             },
             "HTTP/1.1",
-            format!("{dst_host}:{dst_port}"),
+            target_authority,
             path,
             query,
             headers,
@@ -289,6 +297,14 @@ impl EgressServer {
                             ctx.bytes_in = from_client;
                             ctx.bytes_out = from_server;
                         }
+                        // Ferry Audit Hook: Egress traffic departed via ferry-escaper -> record stats
+                        srv_c.audit.load_full().record_egress_departure(
+                            &ctx,
+                            &pol_c.escaper_name,
+                            200,
+                            ctx.bytes_in,
+                            ctx.bytes_out,
+                        );
                         srv_c.finish_policy_logging(&pol_c, &ctx, None).await;
                     }
                     Err(e) => {
@@ -341,7 +357,12 @@ impl EgressServer {
             out_req = out_req.header(k, v);
         }
         if !ctx.request_headers.contains_key(header::HOST) {
-            out_req = out_req.header(header::HOST, &dst_host);
+            let host_val = if dst_host.contains(':') {
+                format!("[{dst_host}]")
+            } else {
+                dst_host.clone()
+            };
+            out_req = out_req.header(header::HOST, host_val);
         }
         let built_req = out_req.body(Full::new(body_bytes)).unwrap();
 
@@ -355,6 +376,14 @@ impl EgressServer {
                     .map(|c| c.to_bytes())
                     .unwrap_or_default();
                 ctx.bytes_out = bytes.len() as u64;
+                // Ferry Audit Hook: Egress HTTP traffic departed via ferry-escaper -> record stats
+                self.audit.load_full().record_egress_departure(
+                    &ctx,
+                    &policy.escaper_name,
+                    parts.status.as_u16(),
+                    ctx.bytes_in,
+                    ctx.bytes_out,
+                );
                 self.finish_policy_logging(&policy, &ctx, None).await;
                 let mut rebuilt = Response::from_parts(parts, full_body(bytes));
                 rebuilt.headers_mut().remove(header::TRANSFER_ENCODING);
@@ -422,15 +451,56 @@ fn verify_proxy_auth(ctx: &RequestContext, listener: &CompiledEgressListener) ->
     }
 }
 
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn strip_ipv6_brackets(host: &str) -> String {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string()
+}
+
+fn parse_host_header(host_hdr: &str, default_port: u16) -> (String, u16) {
+    let trimmed = host_hdr.trim();
+    // Bracketed IPv6: `[2606:4700:4700::1111]:8080` or `[2606:4700:4700::1111]`
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((v6, after)) = rest.split_once(']') {
+            if let Some(port_str) = after.strip_prefix(':') {
+                if let Ok(port) = port_str.parse::<u16>() {
+                    return (v6.to_string(), port);
+                }
+            }
+            return (v6.to_string(), default_port);
+        }
+    }
+    // Unbracketed IPv6 literal without port
+    if trimmed.matches(':').count() > 1 {
+        return (trimmed.to_string(), default_port);
+    }
+    // Domain or IPv4 with optional `:port`
+    if let Some((h, p)) = trimmed.rsplit_once(':') {
+        if let Ok(port) = p.parse::<u16>() {
+            return (h.to_string(), port);
+        }
+    }
+    (trimmed.to_string(), default_port)
+}
+
 fn extract_destination(req: &Request<Incoming>) -> Option<(String, u16)> {
     if req.method() == Method::CONNECT {
         let auth = req.uri().authority()?;
-        let host = auth.host().to_string();
+        let host = strip_ipv6_brackets(auth.host());
         let port = auth.port_u16().unwrap_or(443);
         return Some((host, port));
     }
     if let Some(auth) = req.uri().authority() {
-        let host = auth.host().to_string();
+        let host = strip_ipv6_brackets(auth.host());
         let default_port = if req.uri().scheme_str() == Some("https") {
             443
         } else {
@@ -440,12 +510,7 @@ fn extract_destination(req: &Request<Incoming>) -> Option<(String, u16)> {
         return Some((host, port));
     }
     let host_hdr = req.headers().get(header::HOST)?.to_str().ok()?;
-    if let Some((h, p)) = host_hdr.rsplit_once(':') {
-        if let Ok(port) = p.parse::<u16>() {
-            return Some((h.to_string(), port));
-        }
-    }
-    Some((host_hdr.to_string(), 80))
+    Some(parse_host_header(host_hdr, 80))
 }
 
 fn full_body(b: Bytes) -> ProxyBody {
@@ -468,4 +533,31 @@ fn simple_to_hyper(sresp: SimpleResponse) -> Response<ProxyBody> {
     builder
         .body(full_body(sresp.body))
         .unwrap_or_else(|_| Response::new(full_body(Bytes::new())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_host_header_ipv4_ipv6_and_domain() {
+        assert_eq!(parse_host_header("ifconfig.io", 80), ("ifconfig.io".into(), 80));
+        assert_eq!(parse_host_header("ifconfig.io:8080", 80), ("ifconfig.io".into(), 8080));
+        assert_eq!(parse_host_header("1.1.1.1", 80), ("1.1.1.1".into(), 80));
+        assert_eq!(parse_host_header("1.1.1.1:443", 80), ("1.1.1.1".into(), 443));
+        assert_eq!(
+            parse_host_header("[2606:4700:4700::1111]", 80),
+            ("2606:4700:4700::1111".into(), 80)
+        );
+        assert_eq!(
+            parse_host_header("[2606:4700:4700::1111]:8443", 80),
+            ("2606:4700:4700::1111".into(), 8443)
+        );
+        assert_eq!(
+            parse_host_header("2606:4700:4700::1111", 80),
+            ("2606:4700:4700::1111".into(), 80)
+        );
+        assert_eq!(format_host_port("2606:4700:4700::1111", 443), "[2606:4700:4700::1111]:443");
+        assert_eq!(format_host_port("1.1.1.1", 80), "1.1.1.1:80");
+    }
 }

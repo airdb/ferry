@@ -1,6 +1,7 @@
 use arc_swap::ArcSwap;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use ferry_audit::{AuditEngine, AuditSpec};
 use ferry_config::FerryConfig;
 use ferry_core::MetricsStore;
 use ferry_egress::{CompiledEgressSnapshot, EgressServer};
@@ -95,10 +96,11 @@ escaper = "direct"
     let mut cfg_b: FerryConfig = toml::from_str(&cfg_b_raw).unwrap();
     cfg_b.normalize();
     let metrics_b = Arc::new(MetricsStore::new());
+    let audit_b = Arc::new(ArcSwap::from_pointee(AuditEngine::new(AuditSpec::default())));
     let snap_b = Arc::new(ArcSwap::from_pointee(
         CompiledEgressSnapshot::compile(&cfg_b).unwrap(),
     ));
-    let server_b = EgressServer::new(snap_b, Arc::clone(&metrics_b));
+    let server_b = EgressServer::new(snap_b, audit_b, Arc::clone(&metrics_b));
 
     // Proxy A: front egress proxy with Auth + Deny ACL + Anti-SSRF policy + ProxyChain policy
     let cfg_a_raw = format!(
@@ -150,10 +152,11 @@ escaper = "via_parent"
     let mut cfg_a: FerryConfig = toml::from_str(&cfg_a_raw).unwrap();
     cfg_a.normalize();
     let metrics_a = Arc::new(MetricsStore::new());
+    let audit_a = Arc::new(ArcSwap::from_pointee(AuditEngine::new(AuditSpec::default())));
     let snap_a = Arc::new(ArcSwap::from_pointee(
         CompiledEgressSnapshot::compile(&cfg_a).unwrap(),
     ));
-    let server_a = EgressServer::new(snap_a, Arc::clone(&metrics_a));
+    let server_a = EgressServer::new(snap_a, Arc::clone(&audit_a), Arc::clone(&metrics_a));
 
     let (tx, rx) = watch::channel(false);
     let _hb = server_b.spawn_listeners(&rx).unwrap();
@@ -198,6 +201,11 @@ escaper = "via_parent"
     let snap = metrics_a.snapshot();
     assert!(snap.egress_requests >= 4);
     assert_eq!(snap.ingress_requests, 0);
+    // Verify ferry-audit recorded egress departure stats automatically
+    let astats = audit_a.load().stats();
+    assert_eq!(astats.egress_departures, 1);
+    assert!(astats.egress_bytes_in > 0);
+    assert!(astats.egress_bytes_out > 0);
 
     let _ = tx.send(true);
 }

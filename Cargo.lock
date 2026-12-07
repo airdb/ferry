@@ -319,6 +319,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferry-audit"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "dashmap",
+ "ferry-core",
+ "http",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "ferry-cache"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "dashmap",
+ "http",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+]
+
+[[package]]
 name = "ferry-config"
 version = "0.1.0"
 dependencies = [
@@ -363,6 +393,7 @@ dependencies = [
  "arc-swap",
  "base64 0.22.1",
  "bytes",
+ "ferry-audit",
  "ferry-config",
  "ferry-core",
  "ferry-escaper",
@@ -401,11 +432,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferry-fw"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dashmap",
+ "ferry-waf",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ferry-ingress"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
  "bytes",
+ "ferry-audit",
+ "ferry-cache",
  "ferry-config",
  "ferry-core",
  "ferry-expr",
@@ -440,6 +488,7 @@ dependencies = [
  "ferry-expr",
  "ferry-ratelimit",
  "ferry-router",
+ "ferry-waf",
  "hmac",
  "http",
  "ipnet",
@@ -458,6 +507,7 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "bytes",
+ "ferry-audit",
  "ferry-config",
  "ferry-core",
  "ferry-egress",
@@ -518,6 +568,22 @@ dependencies = [
  "http",
  "parking_lot",
  "rand",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "ferry-waf"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "dashmap",
+ "ferry-core",
+ "http",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
  "tokio",
  "tracing",
 ]

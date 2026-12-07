@@ -1,6 +1,7 @@
 pub mod context;
 pub mod error;
 pub mod metrics;
+pub mod posture;
 
 pub use context::{
     BufferingMode, ClientInfo, GeoInfo, IpSource, PluginAction, RequestContext, SimpleResponse,
@@ -8,3 +9,4 @@ pub use context::{
 };
 pub use error::ProxyError;
 pub use metrics::{MetricsSnapshot, MetricsStore, RecentEvent};
+pub use posture::{AtomicPosture, SecurityPosture};

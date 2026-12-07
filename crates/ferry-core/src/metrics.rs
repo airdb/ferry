@@ -54,6 +54,7 @@ pub struct MetricsSnapshot {
     pub ingress_requests: u64,
     pub egress_requests: u64,
     pub egress_ssrf_blocked: u64,
+    pub honeypot_hits: u64,
     pub window_seconds: usize,
     pub window_requests: u64,
     pub s2xx: u64,
@@ -78,6 +79,7 @@ pub struct MetricsStore {
     total_ingress_requests: AtomicU64,
     total_egress_requests: AtomicU64,
     total_egress_ssrf_blocked: AtomicU64,
+    total_honeypot_hits: AtomicU64,
     total_2xx: AtomicU64,
     total_3xx: AtomicU64,
     total_4xx: AtomicU64,
@@ -107,6 +109,7 @@ impl MetricsStore {
             total_ingress_requests: AtomicU64::new(0),
             total_egress_requests: AtomicU64::new(0),
             total_egress_ssrf_blocked: AtomicU64::new(0),
+            total_honeypot_hits: AtomicU64::new(0),
             total_2xx: AtomicU64::new(0),
             total_3xx: AtomicU64::new(0),
             total_4xx: AtomicU64::new(0),
@@ -136,6 +139,10 @@ impl MetricsStore {
 
     pub fn inc_egress_ssrf_blocked(&self) {
         self.total_egress_ssrf_blocked.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_honeypot_hit(&self) {
+        self.total_honeypot_hits.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn inc_mirrored(&self) {
@@ -340,6 +347,7 @@ impl MetricsStore {
             ingress_requests: self.total_ingress_requests.load(Ordering::Relaxed),
             egress_requests: self.total_egress_requests.load(Ordering::Relaxed),
             egress_ssrf_blocked: self.total_egress_ssrf_blocked.load(Ordering::Relaxed),
+            honeypot_hits: self.total_honeypot_hits.load(Ordering::Relaxed),
             window_seconds: RING_SECONDS,
             window_requests,
             s2xx,
@@ -400,6 +408,13 @@ impl MetricsStore {
         out.push_str(&format!(
             "ferry_egress_ssrf_blocked_total {}\n",
             self.total_egress_ssrf_blocked.load(Ordering::Relaxed)
+        ));
+
+        out.push_str("# HELP ferry_honeypot_hits_total Total requests trapped by deception honeypot plugin\n");
+        out.push_str("# TYPE ferry_honeypot_hits_total counter\n");
+        out.push_str(&format!(
+            "ferry_honeypot_hits_total {}\n",
+            self.total_honeypot_hits.load(Ordering::Relaxed)
         ));
 
         out.push_str("# HELP ferry_blocked_requests_total Total requests blocked by plugins/WAF\n");
