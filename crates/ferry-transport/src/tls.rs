@@ -1,5 +1,6 @@
 use ferry_config::{CertificateConfig, ListenerConfig};
 use ferry_core::ProxyError;
+use ferry_router::DomainMatcher;
 use rustls::crypto::ring::sign::any_supported_type;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
@@ -12,8 +13,7 @@ use tokio_rustls::TlsAcceptor;
 
 #[derive(Debug)]
 struct SniCertResolver {
-    exact: BTreeMap<String, Arc<CertifiedKey>>,
-    wildcards: Vec<(String, Arc<CertifiedKey>)>,
+    domains: DomainMatcher<Arc<CertifiedKey>>,
     default_cert: Option<Arc<CertifiedKey>>,
     reject_unknown_sni: bool,
 }
@@ -21,14 +21,8 @@ struct SniCertResolver {
 impl ResolvesServerCert for SniCertResolver {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         if let Some(sni) = client_hello.server_name() {
-            let lower = sni.to_ascii_lowercase();
-            if let Some(ck) = self.exact.get(&lower) {
+            if let Some(ck) = self.domains.lookup(sni) {
                 return Some(Arc::clone(ck));
-            }
-            for (suffix, ck) in &self.wildcards {
-                if lower.ends_with(suffix.as_str()) && lower.len() > suffix.len() {
-                    return Some(Arc::clone(ck));
-                }
             }
         }
         if self.reject_unknown_sni {
@@ -43,20 +37,14 @@ pub fn build_tls_acceptor(
     listener: &ListenerConfig,
     certs: &BTreeMap<String, CertificateConfig>,
 ) -> Result<TlsAcceptor, ProxyError> {
-    let mut exact = BTreeMap::new();
-    let mut wildcards = Vec::new();
+    let mut domains = DomainMatcher::new();
     let mut loaded_by_name = BTreeMap::new();
 
     for (name, c) in certs {
         let ck = Arc::new(load_certified_key(&c.cert_path, &c.key_path)?);
         loaded_by_name.insert(name.clone(), Arc::clone(&ck));
         for d in &c.domains {
-            let lower = d.to_ascii_lowercase();
-            if let Some(suffix) = lower.strip_prefix('*') {
-                wildcards.push((suffix.to_string(), Arc::clone(&ck)));
-            } else {
-                exact.insert(lower, Arc::clone(&ck));
-            }
+            domains.insert(d, Arc::clone(&ck));
         }
     }
 
@@ -67,8 +55,7 @@ pub fn build_tls_acceptor(
         .cloned();
 
     let resolver = Arc::new(SniCertResolver {
-        exact,
-        wildcards,
+        domains,
         default_cert,
         reject_unknown_sni: listener.ssl_reject_handshake,
     });

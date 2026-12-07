@@ -129,8 +129,9 @@ impl HttpPlugin for AuthPlugin {
             }
             AuthMode::JwtHs256 { secret } => {
                 if let Some(tok) = auth_hdr.strip_prefix("Bearer ") {
-                    if let Ok(sub) = verify_jwt_hs256(tok.trim(), secret) {
+                    if let Ok((sub, groups)) = verify_jwt_hs256(tok.trim(), secret) {
                         ctx.auth_user = Some(sub);
+                        ctx.auth_groups = groups;
                         return Ok(PluginAction::Continue);
                     }
                 }
@@ -144,7 +145,7 @@ impl HttpPlugin for AuthPlugin {
     }
 }
 
-fn verify_jwt_hs256(token: &str, secret: &[u8]) -> Result<String, ()> {
+fn verify_jwt_hs256(token: &str, secret: &[u8]) -> Result<(String, Vec<String>), ()> {
     let mut parts = token.split('.');
     let h_b64 = parts.next().ok_or(())?;
     let p_b64 = parts.next().ok_or(())?;
@@ -177,5 +178,14 @@ fn verify_jwt_hs256(token: &str, secret: &[u8]) -> Result<String, ()> {
         .and_then(|v| v.as_str())
         .unwrap_or("jwt_user")
         .to_string();
-    Ok(sub)
+    let groups = payload
+        .get("groups")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok((sub, groups))
 }

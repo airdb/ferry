@@ -1,0 +1,15 @@
+[package]
+name = "ferry-upstream"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+ferry-config.workspace = true
+ferry-core.workspace = true
+http.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+tokio.workspace = true
+tracing.workspace = true

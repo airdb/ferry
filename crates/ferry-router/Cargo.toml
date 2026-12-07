@@ -1,0 +1,11 @@
+[package]
+name = "ferry-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ferry-core.workspace = true
+http.workspace = true
+ipnet.workspace = true
+serde.workspace = true

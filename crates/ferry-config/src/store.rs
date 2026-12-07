@@ -31,12 +31,13 @@ impl FileConfigStore {
                 self.path.display()
             ))
         })?;
-        let cfg: FerryConfig = toml::from_str(&content).map_err(|e| {
+        let mut cfg: FerryConfig = toml::from_str(&content).map_err(|e| {
             ProxyError::Config(format!(
                 "failed parsing TOML '{}': {e}",
                 self.path.display()
             ))
         })?;
+        cfg.normalize();
         validate_config(&cfg)?;
         Ok(cfg)
     }

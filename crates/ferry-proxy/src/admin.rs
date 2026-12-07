@@ -1,13 +1,25 @@
 use crate::engine::FerryEngine;
-use crate::snapshot::SimulateRequest;
 use bytes::Bytes;
+use ferry_egress::{EgressEscaper, EgressSimulateRequest};
+use ferry_ingress::{SimulateRequest, Upstream};
 use http::{header, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use serde::Serialize;
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 type BoxBody = Full<Bytes>;
+
+#[derive(Serialize)]
+struct IngressListenerSummary {
+    name: String,
+    addr: String,
+    tls: bool,
+    ssl_reject_handshake: bool,
+    proxy_protocol: bool,
+}
 
 #[derive(Serialize)]
 struct RouteSummary {
@@ -17,9 +29,82 @@ struct RouteSummary {
     hosts: Vec<String>,
     path_prefix: Option<String>,
     path_exact: Option<String>,
+    priority: i32,
+    buffering: String,
+    countries: Vec<String>,
+    regions: Vec<String>,
+    users: Vec<String>,
+    groups: Vec<String>,
+    condition: Option<String>,
+    upstream: String,
+    mirror_upstream: Option<String>,
+    plugins: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct UpstreamTargetSummary {
+    addr: String,
+    weight: u32,
+    healthy: bool,
+    active_conns: u64,
+}
+
+#[derive(Serialize)]
+struct UpstreamSummary {
+    name: String,
+    kind: String,
+    lb: Option<String>,
+    gslb: BTreeMap<String, u32>,
+    subclusters: BTreeMap<String, Vec<UpstreamTargetSummary>>,
+}
+
+#[derive(Serialize)]
+struct IngressOverview {
+    listeners: Vec<IngressListenerSummary>,
+    tenants: Vec<String>,
+    routes: Vec<RouteSummary>,
+    upstreams: Vec<UpstreamSummary>,
+}
+
+#[derive(Serialize)]
+struct EgressListenerSummary {
+    name: String,
+    addr: String,
+    protocol: String,
+    require_auth: bool,
+    users_count: usize,
+}
+
+#[derive(Serialize)]
+struct EgressPolicySummary {
+    name: String,
+    listener: String,
+    priority: i32,
+    allow_domains: Vec<String>,
+    deny_domains: Vec<String>,
+    allow_ports: Vec<u16>,
+    block_private_ips: bool,
+    countries: Vec<String>,
+    regions: Vec<String>,
+    users: Vec<String>,
+    groups: Vec<String>,
     condition: Option<String>,
     escaper: String,
     plugins: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct EgressEscaperSummary {
+    name: String,
+    kind: String,
+    detail: String,
+}
+
+#[derive(Serialize)]
+struct EgressOverview {
+    listeners: Vec<EgressListenerSummary>,
+    policies: Vec<EgressPolicySummary>,
+    escapers: Vec<EgressEscaperSummary>,
 }
 
 pub async fn handle_admin_request(
@@ -30,8 +115,32 @@ pub async fn handle_admin_request(
     let method = req.method().clone();
 
     match (method, path.as_str()) {
-        (Method::GET, "/") => html_response(DASHBOARD_HTML),
-        (Method::GET, "/ping") | (Method::GET, "/api/health") => {
+        (Method::GET, "/") | (Method::GET, "/ingress") | (Method::GET, "/egress") => {
+            html_response(DASHBOARD_HTML)
+        }
+        (Method::GET, "/favicon.svg") | (Method::GET, "/favicon.ico") => {
+            let mut resp = Response::new(Full::new(Bytes::from_static(FAVICON_SVG.as_bytes())));
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("image/svg+xml; charset=utf-8"),
+            );
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=86400"),
+            );
+            resp
+        }
+        (Method::GET, "/ping") => {
+            let mut resp = Response::new(Full::new(Bytes::from_static(b"pong")));
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            );
+            resp
+        }
+        (Method::GET, "/api/health") => {
             let snap = engine.snapshot();
             json_response(
                 StatusCode::OK,
@@ -39,9 +148,12 @@ pub async fn handle_admin_request(
                     "status": "ok",
                     "name": snap.config.basic.name,
                     "mode": snap.config.basic.mode,
-                    "listeners": snap.config.listeners.len(),
-                    "routes": snap.config.routes.len(),
-                    "escapers": snap.config.escapers.len(),
+                    "ingress_listeners": snap.config.listeners.len(),
+                    "ingress_routes": snap.config.routes.len(),
+                    "ingress_upstreams": snap.config.upstreams.len(),
+                    "egress_listeners": snap.config.egress.listeners.len(),
+                    "egress_policies": snap.config.egress.policies.len(),
+                    "egress_escapers": snap.config.egress.escapers.len(),
                 }),
             )
         }
@@ -60,26 +172,18 @@ pub async fn handle_admin_request(
             resp
         }
         (Method::GET, "/api/routes") => {
-            let snap = engine.snapshot();
-            let mut list = Vec::new();
-            for routes in snap.routes_by_listener.values() {
-                for r in routes {
-                    list.push(RouteSummary {
-                        name: r.name.clone(),
-                        listener: r.listener.clone(),
-                        tenant: r.tenant.clone(),
-                        hosts: r.hosts.clone(),
-                        path_prefix: r.path_prefix.clone(),
-                        path_exact: r.path_exact.clone(),
-                        condition: r.condition.as_ref().map(|c| c.source().to_string()),
-                        escaper: r.escaper_name.clone(),
-                        plugins: r.plugin_names.clone(),
-                    });
-                }
-            }
-            json_response(StatusCode::OK, &list)
+            let routes = collect_ingress_routes(&engine);
+            json_response(StatusCode::OK, &routes)
         }
-        (Method::POST, "/api/simulate") => {
+        (Method::GET, "/api/ingress") => {
+            let overview = collect_ingress_overview(&engine);
+            json_response(StatusCode::OK, &overview)
+        }
+        (Method::GET, "/api/egress") => {
+            let overview = collect_egress_overview(&engine);
+            json_response(StatusCode::OK, &overview)
+        }
+        (Method::POST, "/api/simulate") | (Method::POST, "/api/ingress/simulate") => {
             let bytes = match req.into_body().collect().await {
                 Ok(c) => c.to_bytes(),
                 Err(e) => {
@@ -100,10 +204,212 @@ pub async fn handle_admin_request(
                 ),
             }
         }
+        (Method::POST, "/api/egress/simulate") => {
+            let bytes = match req.into_body().collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(e) => {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        &serde_json::json!({"error": format!("read body failed: {e}")}),
+                    )
+                }
+            };
+            match serde_json::from_slice::<EgressSimulateRequest>(&bytes) {
+                Ok(sim_req) => {
+                    let res = engine.egress_snapshot().simulate(&sim_req);
+                    json_response(StatusCode::OK, &res)
+                }
+                Err(e) => json_response(
+                    StatusCode::BAD_REQUEST,
+                    &serde_json::json!({"error": format!("invalid egress simulate json: {e}")}),
+                ),
+            }
+        }
         _ => json_response(
             StatusCode::NOT_FOUND,
             &serde_json::json!({"error": "not found"}),
         ),
+    }
+}
+
+fn collect_ingress_routes(engine: &FerryEngine) -> Vec<RouteSummary> {
+    let snap = engine.snapshot();
+    let mut list = Vec::new();
+    for routes in snap.routes_by_listener.values() {
+        for r in routes {
+            list.push(RouteSummary {
+                name: r.name.clone(),
+                listener: r.listener.clone(),
+                tenant: r.tenant.clone(),
+                hosts: r.hosts.clone(),
+                path_prefix: r.path_prefix.clone(),
+                path_exact: r.path_exact.clone(),
+                priority: r.priority,
+                buffering: format!("{:?}", r.buffering).to_ascii_lowercase(),
+                countries: r.countries.clone(),
+                regions: r.regions.clone(),
+                users: r.users.clone(),
+                groups: r.groups.clone(),
+                condition: r.condition.as_ref().map(|c| c.source().to_string()),
+                upstream: r.upstream_name.clone(),
+                mirror_upstream: r.mirror.as_ref().map(|(m, _)| m.upstream.clone()),
+                plugins: r.plugin_names.clone(),
+            });
+        }
+    }
+    list
+}
+
+fn collect_ingress_overview(engine: &FerryEngine) -> IngressOverview {
+    let snap = engine.snapshot();
+    let listeners = snap
+        .config
+        .listeners
+        .iter()
+        .map(|(name, l)| IngressListenerSummary {
+            name: name.clone(),
+            addr: l.addr.clone(),
+            tls: l.tls,
+            ssl_reject_handshake: l.ssl_reject_handshake,
+            proxy_protocol: l.proxy_protocol,
+        })
+        .collect();
+
+    let tenants = snap.tenants.keys().cloned().collect();
+    let routes = collect_ingress_routes(engine);
+
+    let mut upstreams = Vec::new();
+    for (name, up) in &snap.upstreams {
+        match up {
+            Upstream::Pool(pool) => {
+                let mut subclusters = BTreeMap::new();
+                for (sc_name, sc) in &pool.subclusters {
+                    let targets = sc
+                        .instances
+                        .iter()
+                        .map(|inst| UpstreamTargetSummary {
+                            addr: inst.addr.clone(),
+                            weight: inst.base_weight,
+                            healthy: inst.is_available(),
+                            active_conns: inst.active_conns.load(Ordering::Relaxed),
+                        })
+                        .collect();
+                    subclusters.insert(sc_name.clone(), targets);
+                }
+                upstreams.push(UpstreamSummary {
+                    name: name.clone(),
+                    kind: "upstream_pool".into(),
+                    lb: Some(format!("{:?}", pool.algo).to_ascii_lowercase()),
+                    gslb: pool.gslb.clone(),
+                    subclusters,
+                });
+            }
+            Upstream::StaticFs(_) => upstreams.push(UpstreamSummary {
+                name: name.clone(),
+                kind: "static_fs".into(),
+                lb: None,
+                gslb: BTreeMap::new(),
+                subclusters: BTreeMap::new(),
+            }),
+            Upstream::DirectResponse { status, .. } => upstreams.push(UpstreamSummary {
+                name: name.clone(),
+                kind: format!("direct_response ({})", status.as_u16()),
+                lb: None,
+                gslb: BTreeMap::new(),
+                subclusters: BTreeMap::new(),
+            }),
+        }
+    }
+
+    IngressOverview {
+        listeners,
+        tenants,
+        routes,
+        upstreams,
+    }
+}
+
+fn collect_egress_overview(engine: &FerryEngine) -> EgressOverview {
+    let esnap = engine.egress_snapshot();
+
+    let listeners = esnap
+        .listeners
+        .values()
+        .map(|l| EgressListenerSummary {
+            name: l.name.clone(),
+            addr: l.addr.clone(),
+            protocol: l.protocol.clone(),
+            require_auth: l.require_auth,
+            users_count: l.users.len(),
+        })
+        .collect();
+
+    let mut policies = Vec::new();
+    for list in esnap.policies_by_listener.values() {
+        for p in list {
+            policies.push(EgressPolicySummary {
+                name: p.name.clone(),
+                listener: p.listener.clone(),
+                priority: p.priority,
+                allow_domains: p.allow_domains.clone(),
+                deny_domains: p.deny_domains.clone(),
+                allow_ports: p.allow_ports.clone(),
+                block_private_ips: p.block_private_ips,
+                countries: p.countries.clone(),
+                regions: p.regions.clone(),
+                users: p.users.clone(),
+                groups: p.groups.clone(),
+                condition: p.condition.as_ref().map(|c| c.source().to_string()),
+                escaper: p.escaper_name.clone(),
+                plugins: p.plugin_names.clone(),
+            });
+        }
+    }
+
+    let escapers = esnap
+        .escapers
+        .iter()
+        .map(|(name, esc)| match esc.as_ref() {
+            EgressEscaper::Direct {
+                bind_ip,
+                connect_timeout,
+            } => EgressEscaperSummary {
+                name: name.clone(),
+                kind: "direct".into(),
+                detail: format!(
+                    "bind_ip={}, timeout={}s",
+                    bind_ip
+                        .map(|ip| ip.to_string())
+                        .unwrap_or_else(|| "auto".into()),
+                    connect_timeout.as_secs()
+                ),
+            },
+            EgressEscaper::ProxyChain {
+                proxy_addr,
+                proxy_auth_header,
+                connect_timeout,
+            } => EgressEscaperSummary {
+                name: name.clone(),
+                kind: "proxy_chain".into(),
+                detail: format!(
+                    "parent={}, auth={}, timeout={}s",
+                    proxy_addr,
+                    proxy_auth_header.is_some(),
+                    connect_timeout.as_secs()
+                ),
+            },
+            EgressEscaper::Deny { status, message } => EgressEscaperSummary {
+                name: name.clone(),
+                kind: "deny".into(),
+                detail: format!("status={}, msg={}", status.as_u16(), message),
+            },
+        })
+        .collect();
+
+    EgressOverview {
+        listeners,
+        policies,
+        escapers,
     }
 }
 
@@ -128,94 +434,333 @@ fn html_response(html: &'static str) -> Response<BoxBody> {
     resp
 }
 
-const DASHBOARD_HTML: &str = r#"<!doctype html>
+const FAVICON_SVG: &str = include_str!("../../../assets/favicon.svg");
+
+const DASHBOARD_HTML: &str = r##"<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Ferry Edge Gateway — Realtime Dashboard</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <title>Ferry Edge Gateway — Ingress &amp; Egress Dashboard</title>
   <style>
-    :root { color-scheme: dark; --bg:#0d1117; --card:#161b22; --border:#30363d; --fg:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --ok:#3fb950; --warn:#d29922; --err:#f85149; }
-    body { margin:0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--fg); padding:24px; }
-    h1 { margin:0 0 6px; font-size:22px; }
-    .sub { color:var(--muted); margin-bottom:20px; font-size:13px; }
-    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; margin-bottom:20px; }
-    .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; }
+    :root { color-scheme: dark; --bg:#0d1117; --card:#161b22; --border:#30363d; --fg:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --purple:#a371f7; --ok:#3fb950; --warn:#d29922; --err:#f85149; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--fg); }
+    .topbar { display:flex; align-items:center; justify-content:space-between; padding:14px 24px; background:var(--card); border-bottom:1px solid var(--border); flex-wrap:wrap; gap:12px; }
+    .brand { display:flex; align-items:center; gap:12px; }
+    .brand h1 { margin:0; font-size:18px; }
+    .tabs { display:flex; gap:8px; }
+    .tab { padding:7px 16px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--muted); cursor:pointer; font-size:13px; font-weight:600; text-decoration:none; }
+    .tab.active-ingress { background:#1f6feb26; border-color:var(--accent); color:var(--accent); }
+    .tab.active-egress { background:#a371f726; border-color:var(--purple); color:var(--purple); }
+    .meta { font-size:12px; color:var(--muted); display:flex; gap:14px; align-items:center; }
+    .meta a { color:var(--accent); text-decoration:none; }
+    main { padding:22px 24px; max-width:1440px; margin:0 auto; }
+    .page { display:none; }
+    .page.visible { display:block; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(175px,1fr)); gap:12px; margin-bottom:20px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:15px; }
+    .card h3 { margin:0 0 12px; font-size:15px; display:flex; justify-content:space-between; align-items:center; }
     .label { font-size:12px; color:var(--muted); }
-    .val { font-size:26px; font-weight:700; margin-top:4px; }
-    .ok { color:var(--ok); } .warn { color:var(--warn); } .err { color:var(--err); }
+    .val { font-size:24px; font-weight:700; margin-top:4px; }
+    .ok { color:var(--ok); } .warn { color:var(--warn); } .err { color:var(--err); } .accent { color:var(--accent); } .purple { color:var(--purple); }
+    .badge { display:inline-block; padding:2px 7px; border-radius:999px; font-size:11px; font-weight:600; border:1px solid var(--border); }
+    .badge.ok { background:#3fb9501f; border-color:#3fb95055; color:var(--ok); }
+    .badge.err { background:#f851491f; border-color:#f8514955; color:var(--err); }
+    .badge.info { background:#58a6ff1f; border-color:#58a6ff55; color:var(--accent); }
+    .badge.purple { background:#a371f71f; border-color:#a371f755; color:var(--purple); }
     table { width:100%; border-collapse:collapse; font-size:13px; }
-    th,td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--border); }
+    th,td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--border); vertical-align:top; }
     th { color:var(--muted); font-weight:600; }
     code { background:#21262d; padding:2px 6px; border-radius:4px; font-size:12px; }
-    .row { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
-    @media (max-width: 900px) { .row { grid-template-columns:1fr; } }
-    input,button { background:#0d1117; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:6px 10px; font-size:13px; }
-    button { background:var(--accent); color:#0d1117; font-weight:600; cursor:pointer; border:none; }
-    pre { background:#0d1117; border:1px solid var(--border); border-radius:8px; padding:10px; overflow:auto; font-size:12px; }
+    .row { display:grid; grid-template-columns:1.25fr 1fr; gap:16px; margin-bottom:16px; }
+    @media (max-width: 960px) { .row { grid-template-columns:1fr; } }
+    input,select,button { background:#0d1117; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:6px 10px; font-size:13px; }
+    button.btn { background:var(--accent); color:#0d1117; font-weight:600; cursor:pointer; border:none; }
+    button.btn-egress { background:var(--purple); color:#0d1117; font-weight:600; cursor:pointer; border:none; }
+    pre { background:#0d1117; border:1px solid var(--border); border-radius:8px; padding:10px; overflow:auto; font-size:12px; margin:0; }
+    .form-row { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px; }
   </style>
 </head>
 <body>
-  <h1>Ferry — Embedded Edge Dashboard</h1>
-  <div class="sub">Zero-dependency 15-minute realtime metrics &amp; route simulator · <a href="/metrics" style="color:var(--accent)">/metrics (Prometheus)</a></div>
-  <div class="grid" id="kpis"></div>
-  <div class="row">
-    <div class="card">
-      <h3 style="margin-top:0">Active Routes</h3>
-      <table><thead><tr><th>Route</th><th>Tenant</th><th>Match</th><th>Escaper</th><th>Plugins</th></tr></thead><tbody id="routes"></tbody></table>
+  <header class="topbar">
+    <div class="brand">
+      <h1>Ferry Edge Gateway</h1>
+      <nav class="tabs">
+        <a id="tab-ingress" class="tab" href="/ingress" onclick="switchPage('ingress');return false;">Ingress 入站 (ferry-upstream)</a>
+        <a id="tab-egress" class="tab" href="/egress" onclick="switchPage('egress');return false;">Egress 出站 (ferry-escaper)</a>
+      </nav>
     </div>
-    <div class="card">
-      <h3 style="margin-top:0">Route &amp; Condition Simulator</h3>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
-        <input id="simHost" value="api.example.com" placeholder="Host" />
-        <input id="simPath" value="/v1/hello" placeholder="Path" />
-        <input id="simIp" value="203.0.113.10" placeholder="Client IP" />
-        <button onclick="runSim()">Simulate</button>
+    <div class="meta">
+      <span id="nodeMeta">Loading...</span>
+      <a href="/metrics" target="_blank">/metrics</a>
+      <a href="/ping" target="_blank">/ping</a>
+    </div>
+  </header>
+
+  <main>
+    <!-- ==================== INGRESS PAGE ==================== -->
+    <section id="page-ingress" class="page">
+      <div class="grid" id="ingress-kpis"></div>
+
+      <div class="row">
+        <div class="card">
+          <h3>Active Ingress Routes <span class="badge info">ferry-ingress</span></h3>
+          <table>
+            <thead><tr><th>Route</th><th>Tenant</th><th>Match</th><th>Upstream</th><th>Mode / Plugins</th></tr></thead>
+            <tbody id="ingress-routes"></tbody>
+          </table>
+        </div>
+
+        <div class="card">
+          <h3>Ingress Route &amp; Condition Simulator</h3>
+          <div class="form-row">
+            <input id="simHost" value="api.example.com" placeholder="Host" />
+            <input id="simPath" value="/v1/orders" placeholder="Path" />
+            <input id="simIp" value="203.0.113.10" placeholder="Client IP" style="width:120px" />
+            <input id="simCountry" value="" placeholder="Country (DE/CN/US)" style="width:130px" />
+            <input id="simUser" value="" placeholder="User (alice)" style="width:105px" />
+            <input id="simGroup" value="" placeholder="Group (engineering)" style="width:135px" />
+            <input id="simCanary" value="true" placeholder="X-Canary" style="width:90px" />
+            <button class="btn" onclick="runIngressSim()">Simulate</button>
+          </div>
+          <pre id="simOut">Click Simulate to test Tenant + Route + Condition DSL + Plugin matching...</pre>
+        </div>
       </div>
-      <pre id="simOut">Click Simulate to test Tenant + Condition DSL + Plugin matching...</pre>
-    </div>
-  </div>
-  <div class="card" style="margin-top:16px">
-    <h3 style="margin-top:0">Recent 5xx / Blocked Events</h3>
-    <table><thead><tr><th>Time</th><th>Tenant</th><th>Route</th><th>Client IP</th><th>Request</th><th>Status</th><th>Reason</th></tr></thead><tbody id="events"></tbody></table>
-  </div>
+
+      <div class="card" style="margin-bottom:16px">
+        <h3>Ingress Upstreams &amp; GSLB Pools <span class="badge info">ferry-upstream</span></h3>
+        <table>
+          <thead><tr><th>Upstream</th><th>Type / LB</th><th>GSLB Weights</th><th>SubClusters &amp; Targets</th></tr></thead>
+          <tbody id="ingress-upstreams"></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h3>Recent Ingress 5xx / Blocked Events</h3>
+        <table>
+          <thead><tr><th>Time</th><th>Tenant</th><th>Route</th><th>Client IP</th><th>Request</th><th>Status</th><th>Reason</th></tr></thead>
+          <tbody id="ingress-events"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ==================== EGRESS PAGE ==================== -->
+    <section id="page-egress" class="page">
+      <div class="grid" id="egress-kpis"></div>
+
+      <div class="row">
+        <div class="card">
+          <h3>Egress Policies &amp; Target ACLs <span class="badge purple">ferry-egress</span></h3>
+          <table>
+            <thead><tr><th>Policy</th><th>Pri</th><th>Domains / Ports</th><th>Anti-SSRF</th><th>Escaper</th></tr></thead>
+            <tbody id="egress-policies"></tbody>
+          </table>
+        </div>
+
+        <div class="card">
+          <h3>Egress Policy &amp; Anti-SSRF Simulator</h3>
+          <div class="form-row">
+            <input id="esimHost" value="api.openai.com" placeholder="Destination Host / IP" />
+            <input id="esimPort" value="443" placeholder="Port" style="width:70px" />
+            <input id="esimIp" value="10.0.1.5" placeholder="Client IP" style="width:110px" />
+            <input id="esimCountry" value="CN" placeholder="Country" style="width:76px" />
+            <input id="esimUser" value="alice" placeholder="User" style="width:90px" />
+            <input id="esimGroup" value="engineering" placeholder="Group" style="width:110px" />
+            <button class="btn-egress" onclick="runEgressSim()">Simulate</button>
+          </div>
+          <div class="form-row" style="font-size:12px;color:var(--muted)">
+            Quick test:
+            <a href="#" style="color:var(--purple)" onclick="quickEgress('api.openai.com',443);return false;">api.openai.com:443</a>
+            <a href="#" style="color:var(--err)" onclick="quickEgress('169.254.169.254',80);return false;">169.254.169.254:80 (SSRF)</a>
+            <a href="#" style="color:var(--warn)" onclick="quickEgress('evil.example.com',443);return false;">evil.example.com:443</a>
+          </div>
+          <pre id="esimOut">Click Simulate to test Target ACL + Condition DSL + Anti-SSRF + Escaper...</pre>
+        </div>
+      </div>
+
+      <div class="row">
+        <div class="card">
+          <h3>Egress Listeners</h3>
+          <table>
+            <thead><tr><th>Name</th><th>Address</th><th>Protocol</th><th>Proxy Auth</th></tr></thead>
+            <tbody id="egress-listeners"></tbody>
+          </table>
+        </div>
+        <div class="card">
+          <h3>Egress Escapers <span class="badge purple">ferry-escaper</span></h3>
+          <table>
+            <thead><tr><th>Escaper</th><th>Type</th><th>Configuration</th></tr></thead>
+            <tbody id="egress-escapers"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Recent Egress Blocked / SSRF / Error Events</h3>
+        <table>
+          <thead><tr><th>Time</th><th>Policy</th><th>Client IP</th><th>Method / Target</th><th>Status</th><th>Reason</th></tr></thead>
+          <tbody id="egress-events"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
   <script>
+    let currentPage = window.location.pathname === '/egress' ? 'egress' : 'ingress';
+
+    function switchPage(page, push = true) {
+      currentPage = page;
+      document.getElementById('page-ingress').classList.toggle('visible', page === 'ingress');
+      document.getElementById('page-egress').classList.toggle('visible', page === 'egress');
+      document.getElementById('tab-ingress').className = 'tab' + (page === 'ingress' ? ' active-ingress' : '');
+      document.getElementById('tab-egress').className = 'tab' + (page === 'egress' ? ' active-egress' : '');
+      if (push) history.pushState({ page }, '', '/' + page);
+    }
+
+    window.addEventListener('popstate', () => {
+      switchPage(window.location.pathname === '/egress' ? 'egress' : 'ingress', false);
+    });
+
     async function refresh() {
-      const m = await (await fetch('/api/metrics/realtime')).json();
-      document.getElementById('kpis').innerHTML = [
-        ['Total Requests', m.total_requests, ''],
+      const [health, m, ing, egr] = await Promise.all([
+        fetch('/api/health').then(r => r.json()),
+        fetch('/api/metrics/realtime').then(r => r.json()),
+        fetch('/api/ingress').then(r => r.json()),
+        fetch('/api/egress').then(r => r.json()),
+      ]);
+
+      document.getElementById('nodeMeta').textContent =
+        `${health.name} (${health.mode}) · Uptime ${m.uptime_secs}s`;
+
+      // ---- Render Ingress KPIs ----
+      document.getElementById('ingress-kpis').innerHTML = [
+        ['Ingress Requests', m.ingress_requests, 'accent'],
         ['Active Conns', m.active_connections, ''],
         ['2xx (15m)', m.s2xx, 'ok'],
-        ['4xx (15m)', m.s4xx, 'warn'],
-        ['5xx (15m)', m.s5xx, 'err'],
+        ['4xx / 5xx (15m)', `${m.s4xx} / ${m.s5xx}`, 'warn'],
         ['Blocked (15m)', m.blocked, 'err'],
         ['P50 / P95 / P99', `${m.p50_ms} / ${m.p95_ms} / ${m.p99_ms} ms`, ''],
-        ['Uptime', `${m.uptime_secs}s`, '']
+        ['Routes / Upstreams', `${ing.routes.length} / ${ing.upstreams.length}`, ''],
       ].map(([l,v,c]) => `<div class="card"><div class="label">${l}</div><div class="val ${c}">${v}</div></div>`).join('');
 
-      document.getElementById('events').innerHTML = (m.recent_events || []).slice(0,20).map(e =>
-        `<tr><td>${e.timestamp}</td><td><code>${e.tenant}</code></td><td>${e.route}</td><td>${e.client_ip}</td><td>${e.method} ${e.path}</td><td>${e.status}</td><td>${e.reason}</td></tr>`
-      ).join('') || '<tr><td colspan="7" style="color:var(--muted)">No errors or blocks recorded yet.</td></tr>';
+      document.getElementById('ingress-routes').innerHTML = ing.routes.map(r => `
+        <tr>
+          <td><strong>${r.name}</strong><div style="font-size:11px;color:var(--muted)">pri=${r.priority} · ${r.listener}</div></td>
+          <td><code>${r.tenant}</code></td>
+          <td>${(r.hosts.length ? r.hosts : ['*']).join(', ')} <code>${r.path_exact || r.path_prefix || '/'}</code>${r.condition ? `<div style="font-size:11px;color:var(--muted);margin-top:3px">if ${r.condition}</div>` : ''}</td>
+          <td><code>${r.upstream}</code>${r.mirror_upstream ? `<div style="font-size:11px;color:var(--muted)">mirror → ${r.mirror_upstream}</div>` : ''}</td>
+          <td><span class="badge info">${r.buffering}</span><div style="font-size:11px;color:var(--muted);margin-top:4px">${(r.plugins||[]).join(', ') || '-'}</div></td>
+        </tr>`).join('') || '<tr><td colspan="5" style="color:var(--muted)">No ingress routes configured.</td></tr>';
 
-      const routes = await (await fetch('/api/routes')).json();
-      document.getElementById('routes').innerHTML = routes.map(r =>
-        `<tr><td><strong>${r.name}</strong></td><td><code>${r.tenant}</code></td><td>${(r.hosts||['*']).join(',')} ${r.path_exact||r.path_prefix||'/'}</td><td><code>${r.escaper}</code></td><td>${(r.plugins||[]).join(', ')}</td></tr>`
-      ).join('');
+      document.getElementById('ingress-upstreams').innerHTML = ing.upstreams.map(u => {
+        const gslbStr = Object.entries(u.gslb || {}).map(([k,v]) =>
+          `<span class="badge ${k==='BLACKHOLE' && v>0 ? 'err' : 'info'}">${k}: ${v}%</span>`).join(' ') || '-';
+        const scStr = Object.entries(u.subclusters || {}).map(([sc, list]) =>
+          `<div><strong>${sc}</strong>: ${list.map(t => `<span class="badge ${t.healthy?'ok':'err'}">${t.addr} (w=${t.weight})</span>`).join(' ')}</div>`
+        ).join('') || '-';
+        return `<tr><td><strong>${u.name}</strong></td><td><code>${u.kind}</code>${u.lb ? ` / <code>${u.lb}</code>` : ''}</td><td>${gslbStr}</td><td>${scStr}</td></tr>`;
+      }).join('') || '<tr><td colspan="4" style="color:var(--muted)">No upstreams configured.</td></tr>';
+
+      const ingEvents = (m.recent_events || []).filter(e => e.direction !== 'egress').slice(0, 20);
+      document.getElementById('ingress-events').innerHTML = ingEvents.map(e =>
+        `<tr><td>${e.timestamp}</td><td><code>${e.tenant}</code></td><td>${e.route}</td><td>${e.client_ip}</td><td>${e.method} ${e.path}</td><td>${e.status}</td><td>${e.reason}</td></tr>`
+      ).join('') || '<tr><td colspan="7" style="color:var(--muted)">No ingress errors or blocks recorded yet.</td></tr>';
+
+      // ---- Render Egress KPIs ----
+      document.getElementById('egress-kpis').innerHTML = [
+        ['Egress Requests', m.egress_requests, 'purple'],
+        ['Anti-SSRF Blocked', m.egress_ssrf_blocked, 'err'],
+        ['Listeners', egr.listeners.length, ''],
+        ['Policies', egr.policies.length, ''],
+        ['Escapers', egr.escapers.length, ''],
+        ['Active Conns', m.active_connections, ''],
+      ].map(([l,v,c]) => `<div class="card"><div class="label">${l}</div><div class="val ${c}">${v}</div></div>`).join('');
+
+      document.getElementById('egress-policies').innerHTML = egr.policies.map(p => `
+        <tr>
+          <td><strong>${p.name}</strong><div style="font-size:11px;color:var(--muted)">${p.listener}</div></td>
+          <td>${p.priority}</td>
+          <td>
+            <div>allow: ${(p.allow_domains||[]).map(d=>`<code>${d}</code>`).join(' ') || '<code>*</code>'}</div>
+            ${p.deny_domains && p.deny_domains.length ? `<div style="margin-top:3px">deny: ${p.deny_domains.map(d=>`<code>${d}</code>`).join(' ')}</div>` : ''}
+            <div style="font-size:11px;color:var(--muted);margin-top:3px">ports: ${(p.allow_ports||[]).join(', ')}</div>
+          </td>
+          <td><span class="badge ${p.block_private_ips ? 'ok' : 'err'}">${p.block_private_ips ? 'ON' : 'OFF'}</span></td>
+          <td><code>${p.escaper}</code><div style="font-size:11px;color:var(--muted);margin-top:3px">${(p.plugins||[]).join(', ') || '-'}</div></td>
+        </tr>`).join('') || '<tr><td colspan="5" style="color:var(--muted)">No egress policies configured.</td></tr>';
+
+      document.getElementById('egress-listeners').innerHTML = egr.listeners.map(l => `
+        <tr>
+          <td><strong>${l.name}</strong></td>
+          <td><code>${l.addr}</code></td>
+          <td><span class="badge purple">${l.protocol}</span></td>
+          <td><span class="badge ${l.require_auth ? 'ok' : 'info'}">${l.require_auth ? `Required (${l.users_count} users)` : 'Open'}</span></td>
+        </tr>`).join('') || '<tr><td colspan="4" style="color:var(--muted)">No egress listeners configured.</td></tr>';
+
+      document.getElementById('egress-escapers').innerHTML = egr.escapers.map(e => `
+        <tr>
+          <td><strong>${e.name}</strong></td>
+          <td><span class="badge ${e.kind==='deny'?'err':'purple'}">${e.kind}</span></td>
+          <td><code>${e.detail}</code></td>
+        </tr>`).join('') || '<tr><td colspan="3" style="color:var(--muted)">No escapers configured.</td></tr>';
+
+      const egrEvents = (m.recent_events || []).filter(e => e.direction === 'egress').slice(0, 20);
+      document.getElementById('egress-events').innerHTML = egrEvents.map(e =>
+        `<tr><td>${e.timestamp}</td><td>${e.route}</td><td>${e.client_ip}</td><td>${e.method} ${e.host}</td><td>${e.status}</td><td>${e.reason}</td></tr>`
+      ).join('') || '<tr><td colspan="6" style="color:var(--muted)">No egress blocks or errors recorded yet.</td></tr>';
     }
-    async function runSim() {
-      const res = await fetch('/api/simulate', {
+
+    async function runIngressSim() {
+      const headers = {};
+      const canary = document.getElementById('simCanary').value.trim();
+      if (canary) headers['X-Canary'] = canary;
+      const country = document.getElementById('simCountry').value.trim() || null;
+      const user = document.getElementById('simUser').value.trim() || null;
+      const grp = document.getElementById('simGroup').value.trim();
+      const groups = grp ? grp.split(',').map(s => s.trim()).filter(Boolean) : [];
+      const res = await fetch('/api/ingress/simulate', {
         method: 'POST', headers: {'content-type':'application/json'},
         body: JSON.stringify({
           host: document.getElementById('simHost').value,
           path: document.getElementById('simPath').value,
           client_ip: document.getElementById('simIp').value,
-          method: 'GET'
+          country, user, groups,
+          method: 'GET',
+          headers
         })
       });
       document.getElementById('simOut').textContent = JSON.stringify(await res.json(), null, 2);
     }
-    refresh(); setInterval(refresh, 3000);
+
+    async function runEgressSim() {
+      const country = document.getElementById('esimCountry').value.trim() || null;
+      const auth_user = document.getElementById('esimUser').value.trim() || null;
+      const grp = document.getElementById('esimGroup').value.trim();
+      const groups = grp ? grp.split(',').map(s => s.trim()).filter(Boolean) : [];
+      const res = await fetch('/api/egress/simulate', {
+        method: 'POST', headers: {'content-type':'application/json'},
+        body: JSON.stringify({
+          dst_host: document.getElementById('esimHost').value.trim(),
+          dst_port: parseInt(document.getElementById('esimPort').value, 10) || 443,
+          client_ip: document.getElementById('esimIp').value.trim(),
+          country, auth_user, groups
+        })
+      });
+      document.getElementById('esimOut').textContent = JSON.stringify(await res.json(), null, 2);
+    }
+
+    function quickEgress(host, port) {
+      document.getElementById('esimHost').value = host;
+      document.getElementById('esimPort').value = port;
+      runEgressSim();
+    }
+
+    switchPage(currentPage, false);
+    refresh();
+    setInterval(refresh, 3000);
   </script>
 </body>
 </html>
-"#;
+"##;

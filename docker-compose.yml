@@ -8,9 +8,11 @@ services:
     restart: unless-stopped
     ports:
       - "${FERRY_HTTP_PORT:-8080}:8080"
+      - "${FERRY_EGRESS_PORT:-3128}:3128"
       - "${FERRY_ADMIN_PORT:-9090}:9090"
     expose:
       - "8080"
+      - "3128"
       - "9090"
     volumes:
       - ./deploy/ferry.docker.toml:/etc/ferry/ferry.toml:ro

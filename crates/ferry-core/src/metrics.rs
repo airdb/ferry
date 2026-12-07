@@ -25,6 +25,7 @@ struct SecondBucket {
 #[derive(Debug, Clone, Serialize)]
 pub struct RecentEvent {
     pub timestamp: DateTime<Utc>,
+    pub direction: String,
     pub request_id: String,
     pub tenant: String,
     pub route: String,
@@ -50,6 +51,9 @@ pub struct MetricsSnapshot {
     pub uptime_secs: u64,
     pub active_connections: u64,
     pub total_requests: u64,
+    pub ingress_requests: u64,
+    pub egress_requests: u64,
+    pub egress_ssrf_blocked: u64,
     pub window_seconds: usize,
     pub window_requests: u64,
     pub s2xx: u64,
@@ -71,6 +75,9 @@ pub struct MetricsStore {
     started_epoch: u64,
     active_connections: AtomicU64,
     total_requests: AtomicU64,
+    total_ingress_requests: AtomicU64,
+    total_egress_requests: AtomicU64,
+    total_egress_ssrf_blocked: AtomicU64,
     total_2xx: AtomicU64,
     total_3xx: AtomicU64,
     total_4xx: AtomicU64,
@@ -97,6 +104,9 @@ impl MetricsStore {
             started_epoch: now_epoch_sec(),
             active_connections: AtomicU64::new(0),
             total_requests: AtomicU64::new(0),
+            total_ingress_requests: AtomicU64::new(0),
+            total_egress_requests: AtomicU64::new(0),
+            total_egress_ssrf_blocked: AtomicU64::new(0),
             total_2xx: AtomicU64::new(0),
             total_3xx: AtomicU64::new(0),
             total_4xx: AtomicU64::new(0),
@@ -122,6 +132,10 @@ impl MetricsStore {
 
     pub fn inc_blackholed(&self) {
         self.total_blackholed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_egress_ssrf_blocked(&self) {
+        self.total_egress_ssrf_blocked.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn inc_mirrored(&self) {
@@ -152,7 +166,46 @@ impl MetricsStore {
         bytes_out: u64,
         blocked_reason: Option<&str>,
     ) {
+        self.record_directed_request(
+            "ingress",
+            request_id,
+            tenant,
+            route,
+            client_ip,
+            method,
+            host,
+            path,
+            status,
+            latency_ms,
+            bytes_in,
+            bytes_out,
+            blocked_reason,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_directed_request(
+        &self,
+        direction: &str,
+        request_id: &str,
+        tenant: &str,
+        route: &str,
+        client_ip: &str,
+        method: &str,
+        host: &str,
+        path: &str,
+        status: u16,
+        latency_ms: u64,
+        bytes_in: u64,
+        bytes_out: u64,
+        blocked_reason: Option<&str>,
+    ) {
         self.total_requests.fetch_add(1, Ordering::Relaxed);
+        if direction == "egress" {
+            self.total_egress_requests.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.total_ingress_requests.fetch_add(1, Ordering::Relaxed);
+        }
         match status {
             200..=299 => {
                 self.total_2xx.fetch_add(1, Ordering::Relaxed);
@@ -213,6 +266,7 @@ impl MetricsStore {
             }
             events.push_back(RecentEvent {
                 timestamp: Utc::now(),
+                direction: direction.to_string(),
                 request_id: request_id.to_string(),
                 tenant: tenant.to_string(),
                 route: route.to_string(),
@@ -283,6 +337,9 @@ impl MetricsStore {
             uptime_secs: now.saturating_sub(self.started_epoch),
             active_connections: self.active_connections.load(Ordering::Relaxed),
             total_requests: self.total_requests.load(Ordering::Relaxed),
+            ingress_requests: self.total_ingress_requests.load(Ordering::Relaxed),
+            egress_requests: self.total_egress_requests.load(Ordering::Relaxed),
+            egress_ssrf_blocked: self.total_egress_ssrf_blocked.load(Ordering::Relaxed),
             window_seconds: RING_SECONDS,
             window_requests,
             s2xx,
@@ -325,6 +382,24 @@ impl MetricsStore {
         out.push_str(&format!(
             "ferry_requests_total{{class=\"5xx\"}} {}\n",
             self.total_5xx.load(Ordering::Relaxed)
+        ));
+
+        out.push_str("# HELP ferry_direction_requests_total Total requests split by traffic direction (ingress vs egress)\n");
+        out.push_str("# TYPE ferry_direction_requests_total counter\n");
+        out.push_str(&format!(
+            "ferry_direction_requests_total{{direction=\"ingress\"}} {}\n",
+            self.total_ingress_requests.load(Ordering::Relaxed)
+        ));
+        out.push_str(&format!(
+            "ferry_direction_requests_total{{direction=\"egress\"}} {}\n",
+            self.total_egress_requests.load(Ordering::Relaxed)
+        ));
+
+        out.push_str("# HELP ferry_egress_ssrf_blocked_total Total egress requests blocked by anti-SSRF private IP filter\n");
+        out.push_str("# TYPE ferry_egress_ssrf_blocked_total counter\n");
+        out.push_str(&format!(
+            "ferry_egress_ssrf_blocked_total {}\n",
+            self.total_egress_ssrf_blocked.load(Ordering::Relaxed)
         ));
 
         out.push_str("# HELP ferry_blocked_requests_total Total requests blocked by plugins/WAF\n");

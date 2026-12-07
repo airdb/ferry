@@ -1,16 +1,16 @@
 [basic]
 name = "mock-upstream-bj"
 
-[listeners.http]
+[ingress.listeners.http]
 addr = "0.0.0.0:8080"
 
-[escapers.ping_ok]
+[ingress.upstreams.ping_ok]
 type = "direct_response"
 status = 200
-content_type = "application/json; charset=utf-8"
-body = '{"ok":true,"idc":"idc_bj"}'
+content_type = "text/plain; charset=utf-8"
+body = "pong"
 
-[escapers.api_ok]
+[ingress.upstreams.api_ok]
 type = "direct_response"
 status = 200
 content_type = "application/json; charset=utf-8"
@@ -20,15 +20,15 @@ body = '{"upstream":"upstream-bj","idc":"idc_bj"}'
 category = "headers"
 response_set = { "X-Mock-Upstream" = "upstream-bj", "X-Mock-Path" = "$path" }
 
-[routes.ping]
+[ingress.routes.ping]
 listener = "http"
 path_exact = "/ping"
 priority = 100
-escaper = "ping_ok"
+upstream = "ping_ok"
 
-[routes.all]
+[ingress.routes.all]
 listener = "http"
 path_prefix = "/"
 priority = 10
 plugins = ["echo_hdrs"]
-escaper = "api_ok"
+upstream = "api_ok"

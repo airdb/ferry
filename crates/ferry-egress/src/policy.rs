@@ -1,0 +1,482 @@
+use ferry_config::validate::parse_cidr_or_ip;
+use ferry_config::{resolve_secret, FerryConfig};
+use ferry_core::{ClientInfo, GeoInfo, ProxyError, RequestContext, TrafficDirection};
+use ferry_escaper::{is_private_or_metadata_ip, EgressEscaper};
+use ferry_expr::Condition;
+use ferry_plugin::{build_plugin, HttpPlugin};
+use ferry_router::{country_to_region, DomainMatcher, GeoResolver, MatchOutcome, TraceStep};
+use http::HeaderMap;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EgressSimulateRequest {
+    pub listener: Option<String>,
+    pub dst_host: String,
+    #[serde(default = "default_443")]
+    pub dst_port: u16,
+    #[serde(default = "default_client_ip")]
+    pub client_ip: String,
+    #[serde(default)]
+    pub country: Option<String>,
+    #[serde(default)]
+    pub auth_user: Option<String>,
+    #[serde(default)]
+    pub groups: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EgressSimulateResult {
+    pub allowed: bool,
+    pub listener: String,
+    pub dst_host: String,
+    pub dst_port: u16,
+    pub geo: GeoInfo,
+    pub auth_user: Option<String>,
+    pub policy: Option<String>,
+    pub escaper: Option<String>,
+    pub block_private_ips: bool,
+    pub ssrf_blocked: bool,
+    pub plugins: Vec<String>,
+    pub reason: String,
+    pub trace: Vec<TraceStep>,
+}
+
+fn default_443() -> u16 {
+    443
+}
+fn default_client_ip() -> String {
+    "127.0.0.1".into()
+}
+
+pub struct CompiledEgressListener {
+    pub name: String,
+    pub addr: String,
+    pub protocol: String,
+    pub require_auth: bool,
+    pub users: BTreeMap<String, String>,
+    pub user_groups: BTreeMap<String, Vec<String>>,
+    pub idle_timeout_secs: u64,
+}
+
+pub struct CompiledEgressPolicy {
+    pub name: String,
+    pub listener: String,
+    pub priority: i32,
+    pub allow_domains: Vec<String>,
+    pub deny_domains: Vec<String>,
+    allow_matcher: DomainMatcher<()>,
+    deny_matcher: DomainMatcher<()>,
+    pub allow_ports: Vec<u16>,
+    pub block_private_ips: bool,
+    pub countries: Vec<String>,
+    pub exclude_countries: Vec<String>,
+    pub regions: Vec<String>,
+    pub users: Vec<String>,
+    pub groups: Vec<String>,
+    pub condition: Option<Condition>,
+    pub plugins: Vec<Arc<dyn HttpPlugin>>,
+    pub plugin_names: Vec<String>,
+    pub escaper_name: String,
+    pub escaper: Arc<EgressEscaper>,
+}
+
+pub struct CompiledEgressSnapshot {
+    pub geo_resolver: GeoResolver,
+    pub listeners: BTreeMap<String, Arc<CompiledEgressListener>>,
+    pub policies_by_listener: BTreeMap<String, Vec<Arc<CompiledEgressPolicy>>>,
+    pub escapers: BTreeMap<String, Arc<EgressEscaper>>,
+}
+
+impl CompiledEgressSnapshot {
+    pub fn compile(cfg: &FerryConfig) -> Result<Self, ProxyError> {
+        let mut geo_resolver = GeoResolver::new(cfg.geo.trusted_country_header.clone());
+        for entry in &cfg.geo.cidrs {
+            let net = parse_cidr_or_ip(&entry.cidr).map_err(ProxyError::Config)?;
+            geo_resolver.insert_cidr(net, &entry.country, entry.region.as_deref(), entry.asn);
+        }
+
+        let mut listeners = BTreeMap::new();
+        for (name, l) in &cfg.egress.listeners {
+            let mut users = BTreeMap::new();
+            for (u, p) in &l.users {
+                users.insert(u.clone(), resolve_secret(p)?);
+            }
+            listeners.insert(
+                name.clone(),
+                Arc::new(CompiledEgressListener {
+                    name: name.clone(),
+                    addr: l.addr.clone(),
+                    protocol: l.protocol.clone(),
+                    require_auth: l.require_auth,
+                    users,
+                    user_groups: l.user_groups.clone(),
+                    idle_timeout_secs: l.idle_timeout_secs,
+                }),
+            );
+        }
+
+        let mut escapers = BTreeMap::new();
+        for (name, esc) in &cfg.egress.escapers {
+            escapers.insert(name.clone(), Arc::new(EgressEscaper::from_config(esc)?));
+        }
+
+        let mut plugins_map = BTreeMap::new();
+        for (name, pcfg) in &cfg.plugins {
+            plugins_map.insert(name.clone(), build_plugin(name, pcfg)?);
+        }
+
+        let mut policies_by_listener: BTreeMap<String, Vec<Arc<CompiledEgressPolicy>>> =
+            BTreeMap::new();
+        for (name, pol) in &cfg.egress.policies {
+            let condition = pol
+                .condition
+                .as_deref()
+                .map(Condition::compile)
+                .transpose()?;
+            let escaper = escapers.get(&pol.escaper).ok_or_else(|| {
+                ProxyError::Config(format!(
+                    "egress policy '{name}' references unknown escaper '{}'",
+                    pol.escaper
+                ))
+            })?;
+            let mut plugins = Vec::with_capacity(pol.plugins.len());
+            for pname in &pol.plugins {
+                if let Some(p) = plugins_map.get(pname) {
+                    plugins.push(Arc::clone(p));
+                }
+            }
+
+            let mut allow_matcher = DomainMatcher::with_wildcard_apex();
+            for d in &pol.allow_domains {
+                allow_matcher.insert(d, ());
+            }
+            let mut deny_matcher = DomainMatcher::with_wildcard_apex();
+            for d in &pol.deny_domains {
+                deny_matcher.insert(d, ());
+            }
+
+            policies_by_listener
+                .entry(pol.listener.clone())
+                .or_default()
+                .push(Arc::new(CompiledEgressPolicy {
+                    name: name.clone(),
+                    listener: pol.listener.clone(),
+                    priority: pol.priority,
+                    allow_domains: pol
+                        .allow_domains
+                        .iter()
+                        .map(|d| d.to_ascii_lowercase())
+                        .collect(),
+                    deny_domains: pol
+                        .deny_domains
+                        .iter()
+                        .map(|d| d.to_ascii_lowercase())
+                        .collect(),
+                    allow_matcher,
+                    deny_matcher,
+                    allow_ports: pol.allow_ports.clone(),
+                    block_private_ips: pol.block_private_ips,
+                    countries: pol
+                        .countries
+                        .iter()
+                        .map(|c| c.to_ascii_uppercase())
+                        .collect(),
+                    exclude_countries: pol
+                        .exclude_countries
+                        .iter()
+                        .map(|c| c.to_ascii_uppercase())
+                        .collect(),
+                    regions: pol
+                        .regions
+                        .iter()
+                        .map(|r| r.to_ascii_uppercase())
+                        .collect(),
+                    users: pol.users.clone(),
+                    groups: pol.groups.clone(),
+                    condition,
+                    plugins,
+                    plugin_names: pol.plugins.clone(),
+                    escaper_name: pol.escaper.clone(),
+                    escaper: Arc::clone(escaper),
+                }));
+        }
+
+        for list in policies_by_listener.values_mut() {
+            list.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.name.cmp(&b.name)));
+        }
+
+        Ok(Self {
+            geo_resolver,
+            listeners,
+            policies_by_listener,
+            escapers,
+        })
+    }
+
+    pub fn match_policy(
+        &self,
+        listener: &str,
+        dst_host: &str,
+        dst_port: u16,
+        ctx: &RequestContext,
+    ) -> Result<Arc<CompiledEgressPolicy>, ProxyError> {
+        let (res, _) = self.match_policy_with_trace(listener, dst_host, dst_port, ctx);
+        res
+    }
+
+    pub fn match_policy_with_trace(
+        &self,
+        listener: &str,
+        dst_host: &str,
+        dst_port: u16,
+        ctx: &RequestContext,
+    ) -> (Result<Arc<CompiledEgressPolicy>, ProxyError>, Vec<TraceStep>) {
+        let mut trace = Vec::new();
+        let Some(policies) = self.policies_by_listener.get(listener) else {
+            return (
+                Err(ProxyError::Forbidden("no egress policies configured".into())),
+                trace,
+            );
+        };
+
+        for pol in policies {
+            if let Some(reason) = check_egress_geo_and_identity(pol, ctx) {
+                trace.push(TraceStep {
+                    rule: pol.name.clone(),
+                    priority: pol.priority,
+                    outcome: MatchOutcome::Skipped,
+                    reason,
+                });
+                continue;
+            }
+            if let Some(cond) = &pol.condition {
+                if !cond.eval(ctx) {
+                    trace.push(TraceStep {
+                        rule: pol.name.clone(),
+                        priority: pol.priority,
+                        outcome: MatchOutcome::Skipped,
+                        reason: format!("condition_false ({})", cond.source()),
+                    });
+                    continue;
+                }
+            }
+            if !pol.deny_matcher.is_empty() && pol.deny_matcher.matches(dst_host) {
+                let msg = format!(
+                    "target host '{dst_host}' denied by egress policy '{}'",
+                    pol.name
+                );
+                trace.push(TraceStep {
+                    rule: pol.name.clone(),
+                    priority: pol.priority,
+                    outcome: MatchOutcome::Denied,
+                    reason: msg.clone(),
+                });
+                return (Err(ProxyError::Forbidden(msg)), trace);
+            }
+            if !pol.allow_ports.is_empty() && !pol.allow_ports.contains(&dst_port) {
+                trace.push(TraceStep {
+                    rule: pol.name.clone(),
+                    priority: pol.priority,
+                    outcome: MatchOutcome::Skipped,
+                    reason: format!("port_not_allowed ({dst_port})"),
+                });
+                continue;
+            }
+            if !pol.allow_matcher.is_empty() && !pol.allow_matcher.matches(dst_host) {
+                trace.push(TraceStep {
+                    rule: pol.name.clone(),
+                    priority: pol.priority,
+                    outcome: MatchOutcome::Skipped,
+                    reason: format!("domain_not_in_allowlist ('{dst_host}')"),
+                });
+                continue;
+            }
+            trace.push(TraceStep {
+                rule: pol.name.clone(),
+                priority: pol.priority,
+                outcome: MatchOutcome::Matched,
+                reason: format!("matched -> escaper '{}'", pol.escaper_name),
+            });
+            return (Ok(Arc::clone(pol)), trace);
+        }
+
+        (
+            Err(ProxyError::Forbidden(format!(
+                "egress target '{dst_host}:{dst_port}' is not allowed by any policy"
+            ))),
+            trace,
+        )
+    }
+
+    pub fn simulate(&self, req: &EgressSimulateRequest) -> EgressSimulateResult {
+        let listener = req
+            .listener
+            .clone()
+            .or_else(|| self.listeners.keys().next().cloned())
+            .unwrap_or_else(|| "-".into());
+
+        let remote_ip: IpAddr = req
+            .client_ip
+            .parse()
+            .unwrap_or_else(|_| "127.0.0.1".parse().unwrap());
+        let local_addr: SocketAddr = self
+            .listeners
+            .get(&listener)
+            .and_then(|l| l.addr.parse().ok())
+            .unwrap_or_else(|| "127.0.0.1:3128".parse().unwrap());
+
+        let client = ClientInfo::direct(SocketAddr::new(remote_ip, 50000), local_addr);
+        let mut ctx = RequestContext::new(
+            &listener,
+            client,
+            "CONNECT",
+            "https",
+            "HTTP/1.1",
+            format!("{}:{}", req.dst_host, req.dst_port),
+            format!("{}:{}", req.dst_host, req.dst_port),
+            None,
+            HeaderMap::new(),
+        );
+        ctx.direction = TrafficDirection::Egress;
+        ctx.dst_host = Some(req.dst_host.clone());
+        ctx.dst_port = Some(req.dst_port);
+        if let Some(cc) = &req.country {
+            let upper = cc.trim().to_ascii_uppercase();
+            if !upper.is_empty() {
+                ctx.geo = GeoInfo {
+                    region: country_to_region(&upper).map(ToOwned::to_owned),
+                    country: Some(upper),
+                    asn: None,
+                };
+            }
+        } else {
+            ctx.geo = self
+                .geo_resolver
+                .resolve(ctx.client.real_ip, &ctx.request_headers, true);
+        }
+        ctx.auth_user = req.auth_user.clone();
+        if !req.groups.is_empty() {
+            ctx.auth_groups = req.groups.clone();
+        } else if let (Some(u), Some(l)) = (&ctx.auth_user, self.listeners.get(&listener)) {
+            if let Some(gs) = l.user_groups.get(u) {
+                ctx.auth_groups = gs.clone();
+            }
+        }
+
+        let (result, trace) =
+            self.match_policy_with_trace(&listener, &req.dst_host, req.dst_port, &ctx);
+        match result {
+            Ok(pol) => {
+                let ssrf_blocked = pol.block_private_ips
+                    && req
+                        .dst_host
+                        .parse::<IpAddr>()
+                        .map(is_private_or_metadata_ip)
+                        .unwrap_or(false);
+                let escaper_denied = matches!(pol.escaper.as_ref(), EgressEscaper::Deny { .. });
+                let allowed = !ssrf_blocked && !escaper_denied;
+                let reason = if ssrf_blocked {
+                    format!(
+                        "Blocked by anti-SSRF: '{}' is a private/loopback/metadata IP",
+                        req.dst_host
+                    )
+                } else if escaper_denied {
+                    format!("Denied by escaper '{}'", pol.escaper_name)
+                } else {
+                    format!(
+                        "Allowed by policy '{}' -> escaper '{}'",
+                        pol.name, pol.escaper_name
+                    )
+                };
+                EgressSimulateResult {
+                    allowed,
+                    listener,
+                    dst_host: req.dst_host.clone(),
+                    dst_port: req.dst_port,
+                    geo: ctx.geo,
+                    auth_user: ctx.auth_user,
+                    policy: Some(pol.name.clone()),
+                    escaper: Some(pol.escaper_name.clone()),
+                    block_private_ips: pol.block_private_ips,
+                    ssrf_blocked,
+                    plugins: pol.plugin_names.clone(),
+                    reason,
+                    trace,
+                }
+            }
+            Err(err) => EgressSimulateResult {
+                allowed: false,
+                listener,
+                dst_host: req.dst_host.clone(),
+                dst_port: req.dst_port,
+                geo: ctx.geo,
+                auth_user: ctx.auth_user,
+                policy: None,
+                escaper: None,
+                block_private_ips: true,
+                ssrf_blocked: false,
+                plugins: vec![],
+                reason: err.to_string(),
+                trace,
+            },
+        }
+    }
+}
+
+fn check_egress_geo_and_identity(
+    pol: &CompiledEgressPolicy,
+    ctx: &RequestContext,
+) -> Option<String> {
+    if !pol.exclude_countries.is_empty() {
+        if let Some(cc) = &ctx.geo.country {
+            if pol.exclude_countries.iter().any(|c| c == cc) {
+                return Some(format!("country_excluded ('{cc}')"));
+            }
+        }
+    }
+    if !pol.countries.is_empty() {
+        match &ctx.geo.country {
+            Some(cc) if pol.countries.iter().any(|c| c == cc) => {}
+            other => {
+                return Some(format!(
+                    "country_mismatch (need {:?}, got {:?})",
+                    pol.countries, other
+                ));
+            }
+        }
+    }
+    if !pol.regions.is_empty() {
+        match &ctx.geo.region {
+            Some(reg) if pol.regions.iter().any(|r| r == reg) => {}
+            other => {
+                return Some(format!(
+                    "region_mismatch (need {:?}, got {:?})",
+                    pol.regions, other
+                ));
+            }
+        }
+    }
+    if !pol.users.is_empty() {
+        match &ctx.auth_user {
+            Some(u) if pol.users.iter().any(|a| a == u) => {}
+            other => {
+                return Some(format!(
+                    "user_mismatch (need {:?}, got {:?})",
+                    pol.users, other
+                ));
+            }
+        }
+    }
+    if !pol.groups.is_empty() {
+        if !pol.groups.iter().any(|g| ctx.has_group(g)) {
+            return Some(format!(
+                "group_mismatch (need any of {:?}, got {:?})",
+                pol.groups, ctx.auth_groups
+            ));
+        }
+    }
+    None
+}

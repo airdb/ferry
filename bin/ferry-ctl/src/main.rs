@@ -36,6 +36,15 @@ enum Commands {
         method: String,
         #[arg(long, default_value = "127.0.0.1")]
         ip: String,
+        /// Optional ISO country code override (e.g. CN, DE, US, SG)
+        #[arg(long)]
+        country: Option<String>,
+        /// Optional authenticated user identity (e.g. alice)
+        #[arg(long)]
+        user: Option<String>,
+        /// Optional user group membership (repeatable, e.g. --group engineering)
+        #[arg(long = "group")]
+        groups: Vec<String>,
         /// Custom request headers in 'Key: Value' format (repeatable)
         #[arg(short = 'H', long = "header")]
         headers: Vec<String>,
@@ -59,12 +68,15 @@ fn main() -> Result<()> {
             let cfg = store.load_sync()?;
             let snap = CompiledSnapshot::compile(cfg)?;
             println!(
-                "PASS: '{}' validated cleanly (listeners={}, tenants={}, routes={}, escapers={}, plugins={})",
+                "PASS: '{}' validated cleanly (ingress: listeners={}, tenants={}, routes={}, upstreams={} | egress: listeners={}, policies={}, escapers={} | plugins={})",
                 config.display(),
                 snap.config.listeners.len(),
                 snap.tenants.len(),
                 snap.config.routes.len(),
-                snap.escapers.len(),
+                snap.upstreams.len(),
+                snap.config.egress.listeners.len(),
+                snap.config.egress.policies.len(),
+                snap.config.egress.escapers.len(),
                 snap.config.plugins.len(),
             );
         }
@@ -75,6 +87,9 @@ fn main() -> Result<()> {
             path,
             method,
             ip,
+            country,
+            user,
+            groups,
             headers,
         } => {
             let store = FileConfigStore::new(&config);
@@ -94,6 +109,9 @@ fn main() -> Result<()> {
                 path,
                 method,
                 client_ip: ip,
+                country,
+                user,
+                groups,
                 headers: hdr_map,
             });
             println!("{}", serde_json::to_string_pretty(&res)?);

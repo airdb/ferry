@@ -1,4 +1,4 @@
-# Ferry v0.1 — Standalone + Multi-Tenant + GSLB + Audit Reference Config
+# Ferry v0.1 — Dual-Domain Config (Ingress: ferry-upstream | Egress: ferry-escaper)
 
 [basic]
 name = "ferry-edge-local"
@@ -15,20 +15,19 @@ upstream_connect_secs = 3
 upstream_first_byte_secs = 30
 upstream_read_secs = 60
 
-# 1. Listeners
-[listeners.http_8080]
-addr = "127.0.0.1:8080"
-protocols = ["http1", "http2"]
-tls = false
-ssl_reject_handshake = true
-proxy_protocol = false
+# ==============================================================================
+# GEOIP / MULTINATIONAL REGION MAPPING (by country / region)
+# ==============================================================================
+[geo]
+trusted_country_header = "cf-ipcountry"
+cidrs = [
+  { cidr = "203.0.113.0/24", country = "DE", asn = 3320 }, # auto-derived region = "EU"
+  { cidr = "198.51.100.0/24", country = "CN", asn = 4134 }, # auto-derived region = "APAC"
+]
 
-# 2. Tenants (BFE Product isolation boundary; optional in standalone)
-[tenants.commerce]
-hosts = ["api.example.com", "*.shop.example.com"]
-trusted_proxies = ["127.0.0.1/32", "10.0.0.0/8"]
-
-# 3. Plugins (ordered composable pipeline with optional Condition DSL)
+# ==============================================================================
+# SHARED PLUGINS (usable by both Ingress routes and Egress policies)
+# ==============================================================================
 [plugins.ip_guard]
 category = "ip_acl"
 deny = ["198.51.100.0/24"]
@@ -60,53 +59,88 @@ category = "audit_log"
 redact_headers = ["authorization", "cookie", "x-api-key"]
 hash_chain = true
 
-# 4. Escapers (DirectResponse, StaticFS, Two-Tier UpstreamPool with GSLB & BLACKHOLE)
-[escapers.health_ok]
+# ==============================================================================
+# INGRESS DOMAIN (Reverse Proxy / CDN / API Gateway -> ferry-upstream)
+# ==============================================================================
+[ingress.listeners.http_8080]
+addr = "127.0.0.1:8080"
+protocols = ["http1", "http2"]
+tls = false
+ssl_reject_handshake = true
+proxy_protocol = false
+
+[ingress.tenants.commerce]
+hosts = ["api.example.com", "*.shop.example.com"]
+trusted_proxies = ["127.0.0.1/32", "10.0.0.0/8"]
+trusted_user_header = "x-auth-user"
+trusted_groups_header = "x-auth-groups"
+
+[ingress.upstreams.health_ok]
 type = "direct_response"
 status = 200
-content_type = "application/json; charset=utf-8"
-body = '{"status":"ok","gateway":"ferry"}'
+content_type = "text/plain; charset=utf-8"
+body = "pong"
 
-[escapers.api_pool]
+[ingress.upstreams.api_pool]
 type = "upstream_pool"
 lb = "swrr"
 slow_start_secs = 30
 
-[escapers.api_pool.retry]
+[ingress.upstreams.api_pool.retry]
 max_tries = 2
 budget_ratio = 0.2
 on = ["connect_error", "timeout", "http_502", "http_503"]
 
-[escapers.api_pool.health_check]
+[ingress.upstreams.api_pool.health_check]
 path = "/ping"
 interval_secs = 5
 timeout_secs = 2
 
-[escapers.api_pool.gslb]
+[ingress.upstreams.api_pool.gslb]
 idc_bj = 80
 idc_sh = 20
 BLACKHOLE = 0
 
-[escapers.api_pool.subclusters.idc_bj]
+[ingress.upstreams.api_pool.subclusters.idc_bj]
 targets = [
   { addr = "127.0.0.1:18081", weight = 10 },
   { addr = "127.0.0.1:18082", weight = 10 },
 ]
 
-[escapers.api_pool.subclusters.idc_sh]
+[ingress.upstreams.api_pool.subclusters.idc_sh]
 targets = [
   { addr = "127.0.0.1:18083", weight = 10 },
 ]
 
-# 5. Routes
-[routes.health]
+[ingress.routes.health]
 listener = "http_8080"
 path_exact = "/ping"
 priority = 100
 plugins = ["std_headers"]
-escaper = "health_ok"
+upstream = "health_ok"
 
-[routes.commerce_api_canary]
+[ingress.routes.commerce_api_eu_gdpr]
+listener = "http_8080"
+tenant = "commerce"
+hosts = ["api.example.com"]
+path_prefix = "/v1/"
+priority = 80
+regions = ["EU"]
+plugins = ["ip_guard", "rate_guard", "std_headers", "compliance_audit"]
+upstream = "api_pool"
+
+[ingress.routes.commerce_api_eng_vip]
+listener = "http_8080"
+tenant = "commerce"
+hosts = ["api.example.com"]
+path_prefix = "/v1/"
+priority = 70
+groups = ["engineering"]
+buffering = "streaming"
+plugins = ["ip_guard", "rate_guard", "canary_tag", "std_headers", "compliance_audit"]
+upstream = "api_pool"
+
+[ingress.routes.commerce_api_canary]
 listener = "http_8080"
 tenant = "commerce"
 hosts = ["api.example.com"]
@@ -115,9 +149,9 @@ priority = 50
 condition = 'req.header("X-Canary") == "true"'
 buffering = "streaming"
 plugins = ["ip_guard", "rate_guard", "canary_tag", "std_headers", "compliance_audit"]
-escaper = "api_pool"
+upstream = "api_pool"
 
-[routes.commerce_api]
+[ingress.routes.commerce_api]
 listener = "http_8080"
 tenant = "commerce"
 hosts = ["api.example.com"]
@@ -125,5 +159,26 @@ path_prefix = "/v1/"
 priority = 10
 buffering = "buffered"
 plugins = ["ip_guard", "rate_guard", "std_headers", "compliance_audit"]
-escaper = "api_pool"
+upstream = "api_pool"
 fallback = { status = 503, content_type = "application/json", body = '{"error":"service degraded"}' }
+
+# ==============================================================================
+# EGRESS DOMAIN (Outbound Forward Proxy + Anti-SSRF -> ferry-escaper)
+# ==============================================================================
+[egress.listeners.corp_proxy]
+addr = "127.0.0.1:3128"
+protocol = "http_connect"
+require_auth = false
+
+[egress.escapers.direct_default]
+type = "direct"
+connect_timeout_secs = 10
+
+[egress.policies.outbound_allowlist]
+listener = "corp_proxy"
+priority = 10
+allow_domains = ["*.github.com", "*.openai.com", "example.com"]
+allow_ports = [80, 443]
+block_private_ips = true
+plugins = ["rate_guard", "compliance_audit"]
+escaper = "direct_default"

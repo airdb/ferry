@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="AGW — Agent Gateway (Agent Going Well)">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1224"/>
+      <stop offset="55%" stop-color="#111F3E"/>
+      <stop offset="100%" stop-color="#0D2942"/>
+    </linearGradient>
+    <linearGradient id="gate" x1="12" y1="52" x2="52" y2="12" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="55%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#A855F7"/>
+    </linearGradient>
+    <linearGradient id="well" x1="16" y1="40" x2="50" y2="20" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="55%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#4ADE80"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="35%" r="55%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Base squircle badge -->
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bg)"/>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#glow)"/>
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="14.25" fill="none" stroke="#38BDF8" stroke-opacity="0.28" stroke-width="1.5"/>
+
+  <!-- Gateway Arch ("A" + Portal) -->
+  <path d="M16 49 V31 C16 20.5 23.2 14 32 14 C40.8 14 48 20.5 48 31 V49"
+        fill="none" stroke="url(#gate)" stroke-width="5.2" stroke-linecap="round"/>
+
+  <!-- Subtle Gateway baseline threshold -->
+  <path d="M12 49 H22 M42 49 H52"
+        fill="none" stroke="#38BDF8" stroke-opacity="0.55" stroke-width="2.6" stroke-linecap="round"/>
+
+  <!-- "Agent Going Well" rising check-wave through the gate (W / Checkmark momentum) -->
+  <path d="M19 37 L27.5 44 L45.5 25.5"
+        fill="none" stroke="url(#well)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Ingress / Egress flow nodes -->
+  <circle cx="19" cy="37" r="2.8" fill="#38BDF8"/>
+  <circle cx="45.5" cy="25.5" r="2.8" fill="#4ADE80"/>
+
+  <!-- AI Agent 4-point spark star at apex -->
+  <path d="M49.5 11.5 L51 15.2 L54.7 16.7 L51 18.2 L49.5 21.9 L48 18.2 L44.3 16.7 L48 15.2 Z"
+        fill="#34D399"/>
+</svg>

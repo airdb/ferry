@@ -256,6 +256,12 @@ enum VarKind {
     TlsVersion,
     TenantId,
     AuthUser,
+    GeoCountry,
+    GeoRegion,
+    GeoAsn,
+    DstHost,
+    DstPort,
+    TrafficDirection,
 }
 
 #[derive(Debug, Clone)]
@@ -332,6 +338,33 @@ impl ValueExpr {
                     .clone()
                     .map(Value::Str)
                     .unwrap_or(Value::None),
+                VarKind::GeoCountry => ctx
+                    .geo
+                    .country
+                    .clone()
+                    .map(Value::Str)
+                    .unwrap_or(Value::None),
+                VarKind::GeoRegion => ctx
+                    .geo
+                    .region
+                    .clone()
+                    .map(Value::Str)
+                    .unwrap_or(Value::None),
+                VarKind::GeoAsn => ctx
+                    .geo
+                    .asn
+                    .map(|a| Value::Int(a as i64))
+                    .unwrap_or(Value::None),
+                VarKind::DstHost => ctx
+                    .dst_host
+                    .clone()
+                    .map(Value::Str)
+                    .unwrap_or_else(|| Value::Str(ctx.host.clone())),
+                VarKind::DstPort => ctx
+                    .dst_port
+                    .map(|p| Value::Int(p as i64))
+                    .unwrap_or(Value::None),
+                VarKind::TrafficDirection => Value::Str(ctx.direction.as_str().to_string()),
             },
             ValueExpr::Header(name) => ctx
                 .header_str(name)
@@ -388,6 +421,7 @@ enum Expr {
         regex: Regex,
     },
     HasTag(String),
+    InGroup(String),
     Truthy(ValueExpr),
 }
 
@@ -408,6 +442,7 @@ impl Expr {
                 None => false,
             },
             Expr::HasTag(t) => ctx.has_tag(t),
+            Expr::InGroup(g) => ctx.has_group(g),
             Expr::InList { left, items } => match left.eval(ctx).as_str() {
                 Some(s) => items.iter().any(|it| it == s),
                 None => false,
@@ -574,6 +609,13 @@ impl Parser {
                         self.expect(Token::RParen)?;
                         return Ok(Expr::HasTag(tag));
                     }
+                    "in_group" => {
+                        self.next();
+                        self.expect(Token::LParen)?;
+                        let grp = self.expect_str()?;
+                        self.expect(Token::RParen)?;
+                        return Ok(Expr::InGroup(grp));
+                    }
                     _ => {}
                 }
             }
@@ -713,6 +755,12 @@ impl Parser {
                         "tls.version" => VarKind::TlsVersion,
                         "tenant.id" => VarKind::TenantId,
                         "auth.user" => VarKind::AuthUser,
+                        "geo.country" => VarKind::GeoCountry,
+                        "geo.region" => VarKind::GeoRegion,
+                        "geo.asn" => VarKind::GeoAsn,
+                        "dst.host" => VarKind::DstHost,
+                        "dst.port" => VarKind::DstPort,
+                        "traffic.direction" => VarKind::TrafficDirection,
                         other => {
                             return Err(ProxyError::Expression(format!(
                                 "unknown context variable '{other}'"

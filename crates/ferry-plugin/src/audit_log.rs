@@ -13,6 +13,7 @@ use std::io::Write;
 #[derive(Serialize)]
 struct AuditRecord<'a> {
     timestamp: String,
+    direction: &'a str,
     request_id: &'a str,
     tenant: &'a str,
     route: &'a str,
@@ -115,6 +116,7 @@ impl HttpPlugin for AuditLogPlugin {
 
         let record = AuditRecord {
             timestamp: ts,
+            direction: ctx.direction.as_str(),
             request_id: &ctx.request_id,
             tenant: &ctx.tenant_id,
             route,

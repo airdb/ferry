@@ -46,12 +46,15 @@ async fn main() -> Result<()> {
     if args.test {
         let snap = CompiledSnapshot::compile(cfg)?;
         println!(
-            "OK: configuration '{}' is valid (listeners={}, tenants={}, routes={}, escapers={}, plugins={})",
+            "OK: configuration '{}' is valid (ingress: listeners={}, tenants={}, routes={}, upstreams={} | egress: listeners={}, policies={}, escapers={} | plugins={})",
             args.config.display(),
             snap.config.listeners.len(),
             snap.tenants.len(),
             snap.config.routes.len(),
-            snap.escapers.len(),
+            snap.upstreams.len(),
+            snap.config.egress.listeners.len(),
+            snap.config.egress.policies.len(),
+            snap.config.egress.escapers.len(),
             snap.config.plugins.len(),
         );
         return Ok(());

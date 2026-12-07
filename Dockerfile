@@ -23,11 +23,15 @@ RUN apt-get update \
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ferry-core/Cargo.toml crates/ferry-core/Cargo.toml
 COPY crates/ferry-expr/Cargo.toml crates/ferry-expr/Cargo.toml
+COPY crates/ferry-router/Cargo.toml crates/ferry-router/Cargo.toml
 COPY crates/ferry-config/Cargo.toml crates/ferry-config/Cargo.toml
 COPY crates/ferry-ratelimit/Cargo.toml crates/ferry-ratelimit/Cargo.toml
+COPY crates/ferry-upstream/Cargo.toml crates/ferry-upstream/Cargo.toml
+COPY crates/ferry-ingress/Cargo.toml crates/ferry-ingress/Cargo.toml
 COPY crates/ferry-escaper/Cargo.toml crates/ferry-escaper/Cargo.toml
 COPY crates/ferry-plugin/Cargo.toml crates/ferry-plugin/Cargo.toml
 COPY crates/ferry-transport/Cargo.toml crates/ferry-transport/Cargo.toml
+COPY crates/ferry-egress/Cargo.toml crates/ferry-egress/Cargo.toml
 COPY crates/ferry-proxy/Cargo.toml crates/ferry-proxy/Cargo.toml
 COPY bin/ferry/Cargo.toml bin/ferry/Cargo.toml
 COPY bin/ferry-ctl/Cargo.toml bin/ferry-ctl/Cargo.toml
@@ -35,6 +39,7 @@ COPY bin/ferry-ctl/Cargo.toml bin/ferry-ctl/Cargo.toml
 # Copy workspace source and compile static musl binaries
 COPY crates ./crates
 COPY bin ./bin
+COPY assets ./assets
 COPY examples ./examples
 
 RUN MUSL_TARGET="$(cat /tmp/musl_target)" \
@@ -54,7 +59,7 @@ FROM airdb/rustbox AS runtime
 
 COPY --from=builder /rootfs/ /
 
-EXPOSE 8080 9090
+EXPOSE 8080 3128 9090
 
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
   CMD ["/usr/local/bin/ferry-ctl", "ping", "--addr", "127.0.0.1:9090", "--path", "/ping"]

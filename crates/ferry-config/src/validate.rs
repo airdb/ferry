@@ -1,4 +1,4 @@
-use crate::schema::{EscaperConfig, FerryConfig, PluginConfig};
+use crate::schema::{EgressEscaperConfig, FerryConfig, PluginConfig, UpstreamConfig};
 use ferry_core::ProxyError;
 use ferry_expr::Condition;
 use ipnet::IpNet;
@@ -21,15 +21,21 @@ pub fn resolve_secret(raw: &str) -> Result<String, ProxyError> {
 }
 
 pub fn validate_config(cfg: &FerryConfig) -> Result<(), ProxyError> {
-    if cfg.listeners.is_empty() {
+    if cfg.listeners.is_empty() && cfg.egress.listeners.is_empty() {
         return Err(ProxyError::Config(
-            "at least one [listeners.<name>] must be defined".into(),
+            "at least one ingress listener ([listeners.*] / [ingress.listeners.*]) or egress listener ([egress.listeners.*]) must be defined".into(),
         ));
     }
 
     if let Some(admin) = &cfg.basic.admin_addr {
         admin.parse::<SocketAddr>().map_err(|e| {
             ProxyError::Config(format!("invalid basic.admin_addr '{admin}': {e}"))
+        })?;
+    }
+
+    for entry in &cfg.geo.cidrs {
+        parse_cidr_or_ip(&entry.cidr).map_err(|e| {
+            ProxyError::Config(format!("geo.cidrs invalid cidr '{}': {e}", entry.cidr))
         })?;
     }
 
@@ -54,10 +60,10 @@ pub fn validate_config(cfg: &FerryConfig) -> Result<(), ProxyError> {
                 ))
             })?;
         }
-        if let Some(esc) = &tenant.default_escaper {
-            if !cfg.escapers.contains_key(esc) {
+        if let Some(up) = &tenant.default_upstream {
+            if !cfg.upstreams.contains_key(up) {
                 return Err(ProxyError::Config(format!(
-                    "tenant '{tname}' references unknown default_escaper '{esc}'"
+                    "tenant '{tname}' references unknown default_upstream '{up}'"
                 )));
             }
         }
@@ -67,8 +73,8 @@ pub fn validate_config(cfg: &FerryConfig) -> Result<(), ProxyError> {
         validate_plugin(pname, plugin)?;
     }
 
-    for (ename, escaper) in &cfg.escapers {
-        validate_escaper(ename, escaper)?;
+    for (uname, upstream) in &cfg.upstreams {
+        validate_upstream(uname, upstream)?;
     }
 
     for (rname, route) in &cfg.routes {
@@ -84,10 +90,10 @@ pub fn validate_config(cfg: &FerryConfig) -> Result<(), ProxyError> {
                 route.tenant
             )));
         }
-        if !cfg.escapers.contains_key(&route.escaper) {
+        if !cfg.upstreams.contains_key(&route.upstream) {
             return Err(ProxyError::Config(format!(
-                "route '{rname}' references unknown escaper '{}'",
-                route.escaper
+                "route '{rname}' references unknown upstream '{}'",
+                route.upstream
             )));
         }
         for pname in &route.plugins {
@@ -103,10 +109,10 @@ pub fn validate_config(cfg: &FerryConfig) -> Result<(), ProxyError> {
             })?;
         }
         if let Some(mirror) = &route.mirror {
-            if !cfg.escapers.contains_key(&mirror.escaper) {
+            if !cfg.upstreams.contains_key(&mirror.upstream) {
                 return Err(ProxyError::Config(format!(
-                    "route '{rname}' mirror references unknown escaper '{}'",
-                    mirror.escaper
+                    "route '{rname}' mirror references unknown upstream '{}'",
+                    mirror.upstream
                 )));
             }
             if !(0.0..=1.0).contains(&mirror.sample_rate) {
@@ -114,6 +120,71 @@ pub fn validate_config(cfg: &FerryConfig) -> Result<(), ProxyError> {
                     "route '{rname}' mirror sample_rate must be in [0.0, 1.0]"
                 )));
             }
+        }
+    }
+
+    // Validate Egress domain
+    for (lname, l) in &cfg.egress.listeners {
+        l.addr.parse::<SocketAddr>().map_err(|e| {
+            ProxyError::Config(format!(
+                "egress listener '{lname}' invalid addr '{}': {e}",
+                l.addr
+            ))
+        })?;
+        if !matches!(l.protocol.as_str(), "http_connect") {
+            return Err(ProxyError::Config(format!(
+                "egress listener '{lname}' unsupported protocol '{}'",
+                l.protocol
+            )));
+        }
+    }
+
+    for (ename, esc) in &cfg.egress.escapers {
+        match esc {
+            EgressEscaperConfig::Direct { bind_ip, .. } => {
+                if let Some(ip) = bind_ip {
+                    ip.parse::<std::net::IpAddr>().map_err(|e| {
+                        ProxyError::Config(format!(
+                            "egress escaper '{ename}' invalid bind_ip '{ip}': {e}"
+                        ))
+                    })?;
+                }
+            }
+            EgressEscaperConfig::ProxyChain { proxy_addr, .. } => {
+                if !proxy_addr.contains(':') {
+                    return Err(ProxyError::Config(format!(
+                        "egress escaper '{ename}' proxy_addr must be host:port"
+                    )));
+                }
+            }
+            EgressEscaperConfig::Deny { .. } => {}
+        }
+    }
+
+    for (pname, pol) in &cfg.egress.policies {
+        if !cfg.egress.listeners.contains_key(&pol.listener) {
+            return Err(ProxyError::Config(format!(
+                "egress policy '{pname}' references unknown egress listener '{}'",
+                pol.listener
+            )));
+        }
+        if !cfg.egress.escapers.contains_key(&pol.escaper) {
+            return Err(ProxyError::Config(format!(
+                "egress policy '{pname}' references unknown egress escaper '{}'",
+                pol.escaper
+            )));
+        }
+        for pl in &pol.plugins {
+            if !cfg.plugins.contains_key(pl) {
+                return Err(ProxyError::Config(format!(
+                    "egress policy '{pname}' references unknown plugin '{pl}'"
+                )));
+            }
+        }
+        if let Some(cond) = &pol.condition {
+            Condition::compile(cond).map_err(|e| {
+                ProxyError::Config(format!("egress policy '{pname}' invalid condition: {e}"))
+            })?;
         }
     }
 
@@ -208,43 +279,43 @@ fn validate_plugin(name: &str, plugin: &PluginConfig) -> Result<(), ProxyError> 
     Ok(())
 }
 
-fn validate_escaper(name: &str, escaper: &EscaperConfig) -> Result<(), ProxyError> {
-    match escaper {
-        EscaperConfig::UpstreamPool(pool) => {
+fn validate_upstream(name: &str, upstream: &UpstreamConfig) -> Result<(), ProxyError> {
+    match upstream {
+        UpstreamConfig::UpstreamPool(pool) => {
             if !matches!(pool.lb.as_str(), "swrr" | "wlc" | "consistent_hash") {
                 return Err(ProxyError::Config(format!(
-                    "escaper '{name}' unsupported lb '{}'",
+                    "upstream '{name}' unsupported lb '{}'",
                     pool.lb
                 )));
             }
             if pool.targets.is_empty() && pool.subclusters.is_empty() {
                 return Err(ProxyError::Config(format!(
-                    "escaper '{name}' must specify either targets or subclusters"
+                    "upstream '{name}' must specify either targets or subclusters"
                 )));
             }
             for sc in pool.gslb.keys() {
                 if sc != "BLACKHOLE" && !pool.subclusters.contains_key(sc) {
                     return Err(ProxyError::Config(format!(
-                        "escaper '{name}' gslb references unknown subcluster '{sc}'"
+                        "upstream '{name}' gslb references unknown subcluster '{sc}'"
                     )));
                 }
             }
             if !(0.0..=1.0).contains(&pool.retry.budget_ratio) {
                 return Err(ProxyError::Config(format!(
-                    "escaper '{name}' retry.budget_ratio must be in [0.0, 1.0]"
+                    "upstream '{name}' retry.budget_ratio must be in [0.0, 1.0]"
                 )));
             }
             Ok(())
         }
-        EscaperConfig::StaticFs(fs) => {
+        UpstreamConfig::StaticFs(fs) => {
             if fs.root.is_empty() {
                 return Err(ProxyError::Config(format!(
-                    "escaper '{name}' static_fs.root cannot be empty"
+                    "upstream '{name}' static_fs.root cannot be empty"
                 )));
             }
             Ok(())
         }
-        EscaperConfig::DirectResponse(_) => Ok(()),
+        UpstreamConfig::DirectResponse(_) => Ok(()),
     }
 }
 

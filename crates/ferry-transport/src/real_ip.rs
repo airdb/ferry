@@ -1,19 +1,19 @@
 use ferry_core::IpSource;
+use ferry_router::CidrMatcher;
 use http::HeaderMap;
-use ipnet::IpNet;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
-/// Extract real client IP respecting tenant-isolated trusted_proxies (inspired by BFE mod_trust_clientip).
+/// Extract real client IP respecting tenant-isolated trusted_proxies (O(32/128) via CidrMatcher).
 pub fn resolve_client_ip(
     direct_ip: IpAddr,
     headers: &HeaderMap,
-    trusted_proxies: &[IpNet],
+    trusted_proxies: &CidrMatcher<()>,
     custom_header: Option<&str>,
 ) -> (IpAddr, IpSource) {
-    let is_trusted = |ip: IpAddr| trusted_proxies.iter().any(|net| net.contains(&ip));
+    let is_trusted = |ip: IpAddr| trusted_proxies.contains(ip);
 
     if !is_trusted(direct_ip) {
         return (direct_ip, IpSource::Direct);
@@ -74,7 +74,8 @@ mod tests {
 
     #[test]
     fn test_trusted_proxy_xff_right_to_left() {
-        let trusted = vec![IpNet::from_str("10.0.0.0/8").unwrap()];
+        let mut trusted = CidrMatcher::new();
+        trusted.insert(ipnet::IpNet::from_str("10.0.0.0/8").unwrap(), ());
         let mut hdrs = HeaderMap::new();
         hdrs.insert(
             "x-forwarded-for",

@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 ferry-config.workspace = true
 ferry-core.workspace = true
+ferry-router.workspace = true
 http.workspace = true
 ipnet.workspace = true
 rustls.workspace = true

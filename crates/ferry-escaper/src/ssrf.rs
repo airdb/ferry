@@ -1,0 +1,106 @@
+use ferry_core::ProxyError;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+/// Returns true if `ip` is loopback, private (RFC1918 / ULA), CGNAT, link-local / cloud metadata
+/// (`169.254.169.254`), unspecified, broadcast, or multicast.
+pub fn is_private_or_metadata_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_private_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_private_v4(mapped);
+            }
+            is_private_v6(v6)
+        }
+    }
+}
+
+fn is_private_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_loopback()                      // 127.0.0.0/8
+        || ip.is_private()                // 10/8, 172.16/12, 192.168/16
+        || ip.is_link_local()             // 169.254.0.0/16 (AWS/GCP/Aliyun metadata!)
+        || ip.is_unspecified()            // 0.0.0.0/8
+        || ip.is_broadcast()              // 255.255.255.255
+        || ip.is_multicast()              // 224.0.0.0/4
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT
+}
+
+fn is_private_v6(ip: Ipv6Addr) -> bool {
+    let segs = ip.segments();
+    ip.is_loopback()                      // ::1
+        || ip.is_unspecified()            // ::
+        || ip.is_multicast()              // ff00::/8
+        || (segs[0] & 0xfe00) == 0xfc00   // fc00::/7 Unique Local (ULA)
+        || (segs[0] & 0xffc0) == 0xfe80   // fe80::/10 Link-Local
+}
+
+/// Resolve `host:port` via DNS and enforce anti-SSRF check against EVERY resolved IP
+/// before dialing, preventing both direct-IP SSRF and DNS-rebinding bypasses.
+pub async fn resolve_and_verify_target(
+    host: &str,
+    port: u16,
+    block_private_ips: bool,
+) -> Result<SocketAddr, ProxyError> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if block_private_ips && is_private_or_metadata_ip(ip) {
+            return Err(ProxyError::Forbidden(format!(
+                "anti-SSRF blocked private/metadata target IP {ip}"
+            )));
+        }
+        return Ok(SocketAddr::new(ip, port));
+    }
+
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| ProxyError::UpstreamConnect {
+            target: format!("{host}:{port}"),
+            detail: format!("DNS resolution failed: {e}"),
+        })?
+        .collect();
+
+    if addrs.is_empty() {
+        return Err(ProxyError::UpstreamConnect {
+            target: format!("{host}:{port}"),
+            detail: "DNS returned no addresses".into(),
+        });
+    }
+
+    if block_private_ips {
+        for addr in &addrs {
+            if is_private_or_metadata_ip(addr.ip()) {
+                return Err(ProxyError::Forbidden(format!(
+                    "anti-SSRF blocked resolved private/metadata IP {} for host '{}'",
+                    addr.ip(),
+                    host
+                )));
+            }
+        }
+    }
+
+    Ok(addrs[0])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ssrf_private_and_metadata_detection() {
+        assert!(is_private_or_metadata_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_private_or_metadata_ip("10.0.1.5".parse().unwrap()));
+        assert!(is_private_or_metadata_ip("172.16.0.1".parse().unwrap()));
+        assert!(is_private_or_metadata_ip("192.168.1.1".parse().unwrap()));
+        assert!(is_private_or_metadata_ip("169.254.169.254".parse().unwrap()));
+        assert!(is_private_or_metadata_ip("100.64.0.1".parse().unwrap()));
+        assert!(is_private_or_metadata_ip("::1".parse().unwrap()));
+        assert!(is_private_or_metadata_ip("fe80::1".parse().unwrap()));
+        assert!(is_private_or_metadata_ip("fc00::1".parse().unwrap()));
+        assert!(is_private_or_metadata_ip("::ffff:127.0.0.1".parse().unwrap()));
+
+        // Public IPs allowed
+        assert!(!is_private_or_metadata_ip("1.1.1.1".parse().unwrap()));
+        assert!(!is_private_or_metadata_ip("8.8.8.8".parse().unwrap()));
+        assert!(!is_private_or_metadata_ip("2606:4700:4700::1111".parse().unwrap()));
+    }
+}

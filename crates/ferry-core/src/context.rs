@@ -17,10 +17,34 @@ pub enum IpSource {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum TrafficDirection {
+    #[default]
+    Ingress,
+    Egress,
+}
+
+impl TrafficDirection {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TrafficDirection::Ingress => "ingress",
+            TrafficDirection::Egress => "egress",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BufferingMode {
     #[default]
     Buffered,
     Streaming,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GeoInfo {
+    pub country: Option<String>, // ISO 3166-1 alpha-2, e.g. "CN", "US", "DE", "SG"
+    pub region: Option<String>,  // Macro region, e.g. "EU", "APAC", "NA"
+    pub asn: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +124,7 @@ pub enum PluginAction {
 #[derive(Debug, Clone)]
 pub struct RequestContext {
     pub request_id: String,
+    pub direction: TrafficDirection,
     pub start_time: Instant,
     pub listener_name: String,
     pub tenant_id: String,
@@ -110,6 +135,8 @@ pub struct RequestContext {
     pub scheme: String,
     pub proto: String,
     pub host: String,
+    pub dst_host: Option<String>,
+    pub dst_port: Option<u16>,
     pub path: String,
     pub query: Option<String>,
     pub content_length: u64,
@@ -121,6 +148,7 @@ pub struct RequestContext {
     pub upstream_ttfb_ms: Option<u64>,
     pub retries: u32,
     pub tags: Vec<String>,
+    pub geo: GeoInfo,
     pub auth_user: Option<String>,
     pub auth_groups: Vec<String>,
     pub cache_status: String,
@@ -160,6 +188,7 @@ impl RequestContext {
 
         Self {
             request_id,
+            direction: TrafficDirection::Ingress,
             start_time: Instant::now(),
             listener_name: listener_name.into(),
             tenant_id: "default".to_string(),
@@ -170,6 +199,8 @@ impl RequestContext {
             scheme: scheme.into(),
             proto: proto.into(),
             host: host.into(),
+            dst_host: None,
+            dst_port: None,
             path: path.into(),
             query,
             content_length,
@@ -181,6 +212,7 @@ impl RequestContext {
             upstream_ttfb_ms: None,
             retries: 0,
             tags: Vec::new(),
+            geo: GeoInfo::default(),
             auth_user: None,
             auth_groups: Vec::new(),
             cache_status: "BYPASS".to_string(),
@@ -206,6 +238,10 @@ impl RequestContext {
 
     pub fn has_tag(&self, tag: &str) -> bool {
         self.tags.iter().any(|t| t == tag)
+    }
+
+    pub fn has_group(&self, group: &str) -> bool {
+        self.auth_groups.iter().any(|g| g.eq_ignore_ascii_case(group))
     }
 
     pub fn header_str(&self, name: &str) -> Option<&str> {
@@ -266,5 +302,7 @@ impl RequestContext {
             )
             .replace("$tags", &self.tags.join(","))
             .replace("$auth_user", self.auth_user.as_deref().unwrap_or("-"))
+            .replace("$geo_country", self.geo.country.as_deref().unwrap_or("-"))
+            .replace("$geo_region", self.geo.region.as_deref().unwrap_or("-"))
     }
 }

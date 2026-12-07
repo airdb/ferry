@@ -4,6 +4,7 @@ COMPOSE ?= docker compose
 CONFIG ?= examples/ferry.toml
 DOCKER_CONFIG ?= deploy/ferry.docker.toml
 FERRY_HTTP_PORT ?= 8080
+FERRY_EGRESS_PORT ?= 3128
 FERRY_ADMIN_PORT ?= 9090
 
 IMAGE ?= ferry:local
@@ -62,11 +63,12 @@ docker-build: ## Build Ferry Docker image via docker compose (native arch)
 docker-buildx: ## Build multi-arch (amd64 + arm64) static musl Docker image
 	docker buildx build --platform $(PLATFORMS) -t $(IMAGE) .
 
-up: ## Start Ferry + mock multi-IDC upstreams (bj / sh / shadow)
+up: ## Start Ferry (Ingress + Egress) + mock multi-IDC upstreams
 	mkdir -p logs
 	$(COMPOSE) build ferry
 	$(COMPOSE) up -d
-	@echo "Proxy:     http://127.0.0.1:$(FERRY_HTTP_PORT)"
+	@echo "Ingress:   http://127.0.0.1:$(FERRY_HTTP_PORT)"
+	@echo "Egress:    http://127.0.0.1:$(FERRY_EGRESS_PORT)"
 	@echo "Dashboard: http://127.0.0.1:$(FERRY_ADMIN_PORT)"
 	@echo "Metrics:   http://127.0.0.1:$(FERRY_ADMIN_PORT)/metrics"
 
@@ -74,7 +76,8 @@ up-obs: ## Start Ferry stack with Prometheus (:9091)
 	mkdir -p logs
 	$(COMPOSE) build ferry
 	$(COMPOSE) --profile obs up -d
-	@echo "Proxy:      http://127.0.0.1:$(FERRY_HTTP_PORT)"
+	@echo "Ingress:    http://127.0.0.1:$(FERRY_HTTP_PORT)"
+	@echo "Egress:     http://127.0.0.1:$(FERRY_EGRESS_PORT)"
 	@echo "Dashboard:  http://127.0.0.1:$(FERRY_ADMIN_PORT)"
 	@echo "Prometheus: http://127.0.0.1:9091"
 

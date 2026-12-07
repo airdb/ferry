@@ -3,9 +3,13 @@ resolver = "2"
 members = [
     "crates/ferry-core",
     "crates/ferry-expr",
+    "crates/ferry-router",
     "crates/ferry-config",
     "crates/ferry-ratelimit",
+    "crates/ferry-upstream",
+    "crates/ferry-ingress",
     "crates/ferry-escaper",
+    "crates/ferry-egress",
     "crates/ferry-plugin",
     "crates/ferry-transport",
     "crates/ferry-proxy",
@@ -27,7 +31,6 @@ bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 dashmap = "6"
-futures-util = "0.3"
 hmac = "0.12"
 http = "1"
 http-body-util = "0.1"
@@ -52,9 +55,13 @@ uuid = { version = "1", features = ["v4"] }
 
 ferry-core = { path = "crates/ferry-core" }
 ferry-expr = { path = "crates/ferry-expr" }
+ferry-router = { path = "crates/ferry-router" }
 ferry-config = { path = "crates/ferry-config" }
 ferry-ratelimit = { path = "crates/ferry-ratelimit" }
+ferry-upstream = { path = "crates/ferry-upstream" }
+ferry-ingress = { path = "crates/ferry-ingress" }
 ferry-escaper = { path = "crates/ferry-escaper" }
 ferry-plugin = { path = "crates/ferry-plugin" }
 ferry-transport = { path = "crates/ferry-transport" }
+ferry-egress = { path = "crates/ferry-egress" }
 ferry-proxy = { path = "crates/ferry-proxy" }

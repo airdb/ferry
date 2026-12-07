@@ -6,18 +6,181 @@ use std::collections::BTreeMap;
 pub struct FerryConfig {
     #[serde(default)]
     pub basic: BasicConfig,
+    /// GeoIP / Country / Macro-region mapping for multinational routing (by country / region)
+    #[serde(default)]
+    pub geo: GeoConfig,
+    /// Explicit Ingress section (optional; merged into top-level fields by `normalize()`)
+    #[serde(default)]
+    pub ingress: Option<IngressSection>,
+    /// Explicit Egress section (HTTP CONNECT / outbound ACL / anti-SSRF / ferry-escaper)
+    #[serde(default)]
+    pub egress: EgressSection,
     #[serde(default)]
     pub listeners: BTreeMap<String, ListenerConfig>,
     #[serde(default)]
     pub tenants: BTreeMap<String, TenantConfig>,
     #[serde(default)]
     pub routes: BTreeMap<String, RouteConfig>,
-    #[serde(default)]
-    pub escapers: BTreeMap<String, EscaperConfig>,
+    /// Ingress upstreams (accepts legacy `escapers` alias for backwards compatibility)
+    #[serde(default, alias = "escapers")]
+    pub upstreams: BTreeMap<String, UpstreamConfig>,
     #[serde(default)]
     pub plugins: BTreeMap<String, PluginConfig>,
     #[serde(default)]
     pub certificates: BTreeMap<String, CertificateConfig>,
+}
+
+impl FerryConfig {
+    /// Merge explicit `[ingress.*]` section into normalized ingress maps so both flat
+    /// standalone syntax and explicit `[ingress.*]` + `[egress.*]` dual-domain syntax work identically.
+    pub fn normalize(&mut self) {
+        if let Some(ing) = self.ingress.take() {
+            for (k, v) in ing.listeners {
+                self.listeners.entry(k).or_insert(v);
+            }
+            for (k, v) in ing.tenants {
+                self.tenants.entry(k).or_insert(v);
+            }
+            for (k, v) in ing.routes {
+                self.routes.entry(k).or_insert(v);
+            }
+            for (k, v) in ing.upstreams {
+                self.upstreams.entry(k).or_insert(v);
+            }
+            for (k, v) in ing.certificates {
+                self.certificates.entry(k).or_insert(v);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GeoConfig {
+    /// Optional trusted edge header carrying ISO-3166 alpha-2 country code (e.g. "cf-ipcountry", "x-geo-country")
+    #[serde(default)]
+    pub trusted_country_header: Option<String>,
+    /// Static CIDR -> Country/Region/ASN rules loaded into O(32/128) CidrMatcher
+    #[serde(default)]
+    pub cidrs: Vec<GeoCidrConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeoCidrConfig {
+    pub cidr: String,
+    pub country: String,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub asn: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IngressSection {
+    #[serde(default)]
+    pub listeners: BTreeMap<String, ListenerConfig>,
+    #[serde(default)]
+    pub tenants: BTreeMap<String, TenantConfig>,
+    #[serde(default)]
+    pub routes: BTreeMap<String, RouteConfig>,
+    #[serde(default, alias = "escapers")]
+    pub upstreams: BTreeMap<String, UpstreamConfig>,
+    #[serde(default)]
+    pub certificates: BTreeMap<String, CertificateConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EgressSection {
+    #[serde(default)]
+    pub listeners: BTreeMap<String, EgressListenerConfig>,
+    #[serde(default)]
+    pub policies: BTreeMap<String, EgressPolicyConfig>,
+    /// Outbound escapers (`ferry-escaper`: direct / proxy_chain / deny; accepts legacy `outbounds` alias)
+    #[serde(default, alias = "outbounds")]
+    pub escapers: BTreeMap<String, EgressEscaperConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EgressListenerConfig {
+    pub addr: String,
+    /// Protocol: "http_connect" (supports both HTTPS CONNECT tunnel and plain HTTP forward proxy)
+    #[serde(default = "default_egress_protocol")]
+    pub protocol: String,
+    /// Optional Basic Proxy-Authorization credentials (`user = "password"` or `env://...`)
+    #[serde(default)]
+    pub users: BTreeMap<String, String>,
+    /// Optional user -> groups mapping for by-group multinational egress policies
+    #[serde(default)]
+    pub user_groups: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub require_auth: bool,
+    #[serde(default = "default_30")]
+    pub idle_timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EgressPolicyConfig {
+    pub listener: String,
+    #[serde(default)]
+    pub priority: i32,
+    /// Target domain allowlist (exact, `*.domain.com`, or `*`)
+    #[serde(default)]
+    pub allow_domains: Vec<String>,
+    /// Target domain denylist (evaluated before allow_domains)
+    #[serde(default)]
+    pub deny_domains: Vec<String>,
+    /// Allowed destination ports (default `[80, 443]` when empty)
+    #[serde(default = "default_egress_ports")]
+    pub allow_ports: Vec<u16>,
+    /// Anti-SSRF guard: block connections whose resolved IP is loopback/RFC1918/link-local/metadata
+    #[serde(default = "default_true")]
+    pub block_private_ips: bool,
+    /// Multinational routing filters (ISO country codes e.g. ["CN", "SG"], macro-regions e.g. ["EU", "APAC"], users, groups)
+    #[serde(default)]
+    pub countries: Vec<String>,
+    #[serde(default)]
+    pub exclude_countries: Vec<String>,
+    #[serde(default)]
+    pub regions: Vec<String>,
+    #[serde(default)]
+    pub users: Vec<String>,
+    #[serde(default)]
+    pub groups: Vec<String>,
+    /// Optional Condition DSL (supports `dst.host`, `dst.port`, `geo.country`, `geo.region`, `auth.user`, `in_group(...)`)
+    #[serde(default)]
+    pub condition: Option<String>,
+    /// Shared plugins (e.g., `ip_acl`, `rate_limit`, `audit_log`)
+    #[serde(default)]
+    pub plugins: Vec<String>,
+    #[serde(alias = "outbound")]
+    pub escaper: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EgressEscaperConfig {
+    Direct {
+        /// Optional local source IP to bind outbound sockets to (multi-IP egress pool)
+        #[serde(default)]
+        bind_ip: Option<String>,
+        #[serde(default = "default_10")]
+        connect_timeout_secs: u64,
+    },
+    ProxyChain {
+        /// Parent HTTP CONNECT proxy address (`host:port`)
+        proxy_addr: String,
+        #[serde(default)]
+        username: Option<String>,
+        #[serde(default)]
+        password: Option<String>,
+        #[serde(default = "default_10")]
+        connect_timeout_secs: u64,
+    },
+    Deny {
+        #[serde(default = "default_403")]
+        status: u16,
+        #[serde(default = "default_egress_deny_msg")]
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,10 +270,15 @@ pub struct TenantConfig {
     pub trusted_proxies: Vec<String>,
     #[serde(default)]
     pub trusted_ip_header: Option<String>,
+    /// Optional trusted identity headers from upstream SSO / ForwardAuth / Edge (e.g. "x-auth-user", "x-auth-groups")
+    #[serde(default)]
+    pub trusted_user_header: Option<String>,
+    #[serde(default)]
+    pub trusted_groups_header: Option<String>,
     #[serde(default)]
     pub max_conns: Option<u64>,
-    #[serde(default)]
-    pub default_escaper: Option<String>,
+    #[serde(default, alias = "default_escaper")]
+    pub default_upstream: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,13 +294,25 @@ pub struct RouteConfig {
     pub path_exact: Option<String>,
     #[serde(default)]
     pub priority: i32,
+    /// Multinational routing filters (ISO country codes e.g. ["DE", "FR"], macro-regions e.g. ["EU", "APAC"], users, groups)
+    #[serde(default)]
+    pub countries: Vec<String>,
+    #[serde(default)]
+    pub exclude_countries: Vec<String>,
+    #[serde(default)]
+    pub regions: Vec<String>,
+    #[serde(default)]
+    pub users: Vec<String>,
+    #[serde(default)]
+    pub groups: Vec<String>,
     #[serde(default)]
     pub condition: Option<String>,
     #[serde(default)]
     pub buffering: BufferingMode,
     #[serde(default)]
     pub plugins: Vec<String>,
-    pub escaper: String,
+    #[serde(alias = "escaper")]
+    pub upstream: String,
     #[serde(default)]
     pub mirror: Option<MirrorConfig>,
     #[serde(default)]
@@ -141,7 +321,8 @@ pub struct RouteConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MirrorConfig {
-    pub escaper: String,
+    #[serde(alias = "escaper")]
+    pub upstream: String,
     #[serde(default = "default_sample_rate")]
     pub sample_rate: f64,
     #[serde(default = "default_mirror_max_in_flight")]
@@ -160,7 +341,7 @@ pub struct FallbackConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum EscaperConfig {
+pub enum UpstreamConfig {
     UpstreamPool(UpstreamPoolConfig),
     StaticFs(StaticFsConfig),
     DirectResponse(DirectResponseConfig),
@@ -439,6 +620,15 @@ fn default_300() -> u64 {
 }
 fn default_max_entries() -> usize {
     100_000
+}
+fn default_egress_protocol() -> String {
+    "http_connect".into()
+}
+fn default_egress_ports() -> Vec<u16> {
+    vec![80, 443]
+}
+fn default_egress_deny_msg() -> String {
+    "Egress target blocked by policy".into()
 }
 fn default_realm() -> String {
     "Ferry".into()

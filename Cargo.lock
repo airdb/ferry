@@ -357,17 +357,37 @@ dependencies = [
 ]
 
 [[package]]
-name = "ferry-escaper"
+name = "ferry-egress"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
+ "base64 0.22.1",
  "bytes",
  "ferry-config",
  "ferry-core",
+ "ferry-escaper",
+ "ferry-expr",
+ "ferry-plugin",
+ "ferry-router",
  "http",
- "parking_lot",
- "rand",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
  "tokio",
+ "toml",
  "tracing",
+]
+
+[[package]]
+name = "ferry-escaper"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ferry-config",
+ "ferry-core",
+ "http",
+ "tokio",
 ]
 
 [[package]]
@@ -378,6 +398,32 @@ dependencies = [
  "http",
  "ipnet",
  "regex",
+]
+
+[[package]]
+name = "ferry-ingress"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "ferry-config",
+ "ferry-core",
+ "ferry-expr",
+ "ferry-plugin",
+ "ferry-router",
+ "ferry-transport",
+ "ferry-upstream",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "parking_lot",
+ "rand",
+ "serde",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]
@@ -393,6 +439,7 @@ dependencies = [
  "ferry-core",
  "ferry-expr",
  "ferry-ratelimit",
+ "ferry-router",
  "hmac",
  "http",
  "ipnet",
@@ -413,22 +460,15 @@ dependencies = [
  "bytes",
  "ferry-config",
  "ferry-core",
- "ferry-escaper",
- "ferry-expr",
- "ferry-plugin",
- "ferry-transport",
- "futures-util",
+ "ferry-egress",
+ "ferry-ingress",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
- "ipnet",
- "parking_lot",
- "rand",
  "serde",
  "serde_json",
  "tokio",
- "tokio-rustls",
  "toml",
  "tracing",
 ]
@@ -444,17 +484,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferry-router"
+version = "0.1.0"
+dependencies = [
+ "ferry-core",
+ "http",
+ "ipnet",
+ "serde",
+]
+
+[[package]]
 name = "ferry-transport"
 version = "0.1.0"
 dependencies = [
  "ferry-config",
  "ferry-core",
+ "ferry-router",
  "http",
  "ipnet",
  "rustls",
  "rustls-pemfile",
  "tokio",
  "tokio-rustls",
+]
+
+[[package]]
+name = "ferry-upstream"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "ferry-config",
+ "ferry-core",
+ "http",
+ "parking_lot",
+ "rand",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -485,17 +550,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e"
 
 [[package]]
-name = "futures-macro"
-version = "0.3.34"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9fb9654ba8355388abeb8dcb4fc62f511300867002afc858860463bdd9fe0c44"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "futures-sink"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -514,7 +568,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc"
 dependencies = [
  "futures-core",
- "futures-macro",
  "futures-task",
  "pin-project-lite",
  "slab",
