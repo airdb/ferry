@@ -5,6 +5,7 @@ use ferry_config::{AuditConfig, FerryConfig, FileConfigStore};
 use ferry_core::{AtomicPosture, MetricsStore, ProxyError};
 use ferry_egress::{CompiledEgressSnapshot, EgressServer};
 use ferry_ingress::{CompiledIngressSnapshot, IngressServer};
+use ferry_mirror::MirrorStatsHub;
 use ferry_trace::FlightRecorder;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -52,6 +53,7 @@ pub struct FerryEngine {
     metrics: Arc<MetricsStore>,
     posture: Arc<AtomicPosture>,
     recorder: Arc<FlightRecorder>,
+    mirror_hub: Arc<MirrorStatsHub>,
 }
 
 impl FerryEngine {
@@ -59,6 +61,7 @@ impl FerryEngine {
         cfg.normalize();
         let posture = Arc::new(AtomicPosture::default());
         let recorder = Arc::new(FlightRecorder::default());
+        let mirror_hub = Arc::new(MirrorStatsHub::default());
         let audit = build_audit_engine(&cfg.audit, Arc::clone(&posture));
         let egress_compiled = Arc::new(CompiledEgressSnapshot::compile(&cfg)?);
         let ingress_compiled =
@@ -69,17 +72,19 @@ impl FerryEngine {
         let egress_snapshot = Arc::new(ArcSwap::from(egress_compiled));
         let audit_engine = Arc::new(ArcSwap::from(audit));
 
-        let ingress_server = IngressServer::with_recorder(
+        let ingress_server = IngressServer::with_observability(
             Arc::clone(&ingress_snapshot),
             Arc::clone(&audit_engine),
             Arc::clone(&metrics),
             Arc::clone(&recorder),
+            Arc::clone(&mirror_hub),
         );
-        let egress_server = EgressServer::with_recorder(
+        let egress_server = EgressServer::with_observability(
             Arc::clone(&egress_snapshot),
             Arc::clone(&audit_engine),
             Arc::clone(&metrics),
             Arc::clone(&recorder),
+            Arc::clone(&mirror_hub),
         );
 
         Ok(Arc::new(Self {
@@ -91,6 +96,7 @@ impl FerryEngine {
             metrics,
             posture,
             recorder,
+            mirror_hub,
         }))
     }
 
@@ -116,6 +122,10 @@ impl FerryEngine {
 
     pub fn recorder(&self) -> &Arc<FlightRecorder> {
         &self.recorder
+    }
+
+    pub fn mirror_hub(&self) -> &Arc<MirrorStatsHub> {
+        &self.mirror_hub
     }
 
     /// Atomic zero-downtime hot reload for Ingress, Egress, and Audit Engine (preserving runtime SecurityPosture).

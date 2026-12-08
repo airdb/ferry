@@ -399,6 +399,7 @@ dependencies = [
  "ferry-core",
  "ferry-escaper",
  "ferry-expr",
+ "ferry-mirror",
  "ferry-plugin",
  "ferry-router",
  "ferry-trace",
@@ -459,6 +460,7 @@ dependencies = [
  "ferry-config",
  "ferry-core",
  "ferry-expr",
+ "ferry-mirror",
  "ferry-plugin",
  "ferry-router",
  "ferry-trace",
@@ -470,10 +472,31 @@ dependencies = [
  "hyper-util",
  "ipnet",
  "parking_lot",
- "rand",
  "serde",
  "tokio",
  "tokio-rustls",
+ "tracing",
+]
+
+[[package]]
+name = "ferry-mirror"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "chrono",
+ "dashmap",
+ "ferry-core",
+ "ferry-expr",
+ "ferry-upstream",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "parking_lot",
+ "rand",
+ "serde",
+ "sha2",
+ "tokio",
  "tracing",
 ]
 
@@ -515,6 +538,7 @@ dependencies = [
  "ferry-core",
  "ferry-egress",
  "ferry-ingress",
+ "ferry-mirror",
  "ferry-trace",
  "http",
  "http-body-util",

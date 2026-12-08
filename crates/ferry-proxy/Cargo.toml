@@ -12,6 +12,7 @@ ferry-config.workspace = true
 ferry-core.workspace = true
 ferry-egress.workspace = true
 ferry-ingress.workspace = true
+ferry-mirror.workspace = true
 ferry-trace.workspace = true
 http.workspace = true
 http-body-util.workspace = true

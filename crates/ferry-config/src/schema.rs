@@ -231,6 +231,19 @@ pub struct EgressPolicyConfig {
     pub plugins: Vec<String>,
     #[serde(alias = "outbound")]
     pub escaper: String,
+    /// Optional single or multi-target HTTP shadow mirroring (`ferry-mirror`)
+    #[serde(default)]
+    pub mirror: Option<MirrorConfig>,
+    #[serde(default)]
+    pub mirrors: Vec<MirrorConfig>,
+}
+
+impl EgressPolicyConfig {
+    pub fn all_mirrors(&self) -> Vec<&MirrorConfig> {
+        let mut out: Vec<&MirrorConfig> = self.mirror.iter().collect();
+        out.extend(self.mirrors.iter());
+        out
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -396,17 +409,55 @@ pub struct RouteConfig {
     #[serde(default)]
     pub mirror: Option<MirrorConfig>,
     #[serde(default)]
+    pub mirrors: Vec<MirrorConfig>,
+    #[serde(default)]
     pub fallback: Option<FallbackConfig>,
+}
+
+impl RouteConfig {
+    pub fn all_mirrors(&self) -> Vec<&MirrorConfig> {
+        let mut out: Vec<&MirrorConfig> = self.mirror.iter().collect();
+        out.extend(self.mirrors.iter());
+        out
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MirrorConfig {
-    #[serde(alias = "escaper")]
+    /// Ingress UpstreamPool name (accepts legacy `escaper` alias)
+    #[serde(default, alias = "escaper")]
     pub upstream: String,
+    /// Direct `host:port` shadow HTTP endpoint (usable in both Ingress and Egress)
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Optional Condition DSL filter (e.g. `req.method == "GET"`)
+    #[serde(default)]
+    pub condition: Option<String>,
     #[serde(default = "default_sample_rate")]
     pub sample_rate: f64,
     #[serde(default = "default_mirror_max_in_flight")]
     pub max_in_flight: usize,
+    #[serde(default = "default_3000")]
+    pub timeout_ms: u64,
+    /// Nginx `mirror_request_body on|off` parity
+    #[serde(default = "default_true")]
+    pub mirror_request_body: bool,
+    #[serde(default = "default_1mb")]
+    pub max_body_bytes: usize,
+    /// Inject `X-Ferry-Mirror: true` and `X-Ferry-Original-Host` safety headers
+    #[serde(default = "default_true")]
+    pub inject_mirror_headers: bool,
+    #[serde(default)]
+    pub host_rewrite: Option<String>,
+    /// Append Envoy-style `-shadow` suffix to Host header
+    #[serde(default)]
+    pub shadow_host_suffix: bool,
+    /// Sensitive headers to strip before sending to shadow cluster (e.g. `["authorization", "cookie"]`)
+    #[serde(default)]
+    pub strip_headers: Vec<String>,
+    /// Enable zero-latency async primary vs shadow response diffing
+    #[serde(default)]
+    pub compare_response: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -768,6 +819,9 @@ fn default_fail_open() -> String {
 }
 fn default_2000() -> u64 {
     2000
+}
+fn default_3000() -> u64 {
+    3000
 }
 fn default_realm() -> String {
     "Ferry".into()

@@ -250,6 +250,7 @@ pub async fn handle_admin_request(
         (Method::GET, "/metrics") => {
             let mut prom = engine.metrics().render_prometheus();
             prom.push_str(&engine.audit().render_prometheus());
+            prom.push_str(&engine.mirror_hub().render_prometheus());
             let posture = engine.posture().get();
             prom.push_str("# HELP ferry_security_posture Active security posture (0=normal, 1=alert, 2=wartime, 3=lockdown)\n");
             prom.push_str("# TYPE ferry_security_posture gauge\n");
@@ -302,6 +303,18 @@ pub async fn handle_admin_request(
         }
         (Method::DELETE, "/api/traces") => {
             let cleared = engine.recorder().clear();
+            json_response(StatusCode::OK, &serde_json::json!({"cleared": cleared}))
+        }
+        (Method::GET, "/api/mirror/stats") => {
+            let st = engine.mirror_hub().snapshot();
+            json_response(StatusCode::OK, &st)
+        }
+        (Method::GET, "/api/mirror/diffs") => {
+            let diffs = engine.mirror_hub().recent_diffs(50);
+            json_response(StatusCode::OK, &diffs)
+        }
+        (Method::DELETE, "/api/mirror/diffs") => {
+            let cleared = engine.mirror_hub().clear_diffs();
             json_response(StatusCode::OK, &serde_json::json!({"cleared": cleared}))
         }
         (Method::GET, "/api/routes") => {
@@ -438,7 +451,14 @@ fn collect_ingress_routes(engine: &FerryEngine) -> Vec<RouteSummary> {
                 groups: r.groups.clone(),
                 condition: r.condition.as_ref().map(|c| c.source().to_string()),
                 upstream: r.upstream_name.clone(),
-                mirror_upstream: r.mirror.as_ref().map(|(m, _)| m.upstream.clone()),
+                mirror_upstream: {
+                    let targets = r.mirror_fanout.target_names();
+                    if targets.is_empty() {
+                        None
+                    } else {
+                        Some(targets.join(", "))
+                    }
+                },
                 plugins: r.plugin_names.clone(),
             });
         }

@@ -11,6 +11,7 @@ members = [
     "crates/ferry-audit",
     "crates/ferry-trace",
     "crates/ferry-upstream",
+    "crates/ferry-mirror",
     "crates/ferry-ingress",
     "crates/ferry-escaper",
     "crates/ferry-egress",
@@ -68,6 +69,7 @@ ferry-cache = { path = "crates/ferry-cache" }
 ferry-audit = { path = "crates/ferry-audit" }
 ferry-trace = { path = "crates/ferry-trace" }
 ferry-upstream = { path = "crates/ferry-upstream" }
+ferry-mirror = { path = "crates/ferry-mirror" }
 ferry-ingress = { path = "crates/ferry-ingress" }
 ferry-escaper = { path = "crates/ferry-escaper" }
 ferry-plugin = { path = "crates/ferry-plugin" }

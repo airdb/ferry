@@ -13,6 +13,7 @@ ferry-config.workspace = true
 ferry-core.workspace = true
 ferry-escaper.workspace = true
 ferry-expr.workspace = true
+ferry-mirror.workspace = true
 ferry-plugin.workspace = true
 ferry-router.workspace = true
 ferry-trace.workspace = true

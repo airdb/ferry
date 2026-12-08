@@ -8,6 +8,7 @@ use ferry_core::{
     BufferingMode, ClientInfo, IpSource, MetricsStore, PluginAction, ProxyError, RequestContext,
     SimpleResponse, TrafficDirection,
 };
+use ferry_mirror::MirrorStatsHub;
 use ferry_trace::{
     convert_trace_steps, format_proxy_status, format_server_timing, redact_header_map,
     DomainTraceDetail, FlightRecorder, MatchStepRecord, RequestTimeline, RequestTrace,
@@ -23,9 +24,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use parking_lot::Mutex;
-use rand::Rng;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
@@ -39,9 +38,9 @@ pub struct IngressServer {
     audit: Arc<ArcSwap<AuditEngine>>,
     metrics: Arc<MetricsStore>,
     recorder: Arc<FlightRecorder>,
+    mirror_hub: Arc<MirrorStatsHub>,
     xray_verifier: XRayVerifier,
     hc_handles: Mutex<Vec<JoinHandle<()>>>,
-    mirror_in_flight: Arc<AtomicUsize>,
 }
 
 struct IngressTraceState {
@@ -71,14 +70,30 @@ impl IngressServer {
         metrics: Arc<MetricsStore>,
         recorder: Arc<FlightRecorder>,
     ) -> Arc<Self> {
+        Self::with_observability(
+            snapshot,
+            audit,
+            metrics,
+            recorder,
+            Arc::new(MirrorStatsHub::default()),
+        )
+    }
+
+    pub fn with_observability(
+        snapshot: Arc<ArcSwap<CompiledIngressSnapshot>>,
+        audit: Arc<ArcSwap<AuditEngine>>,
+        metrics: Arc<MetricsStore>,
+        recorder: Arc<FlightRecorder>,
+        mirror_hub: Arc<MirrorStatsHub>,
+    ) -> Arc<Self> {
         let srv = Arc::new(Self {
             snapshot,
             audit,
             metrics,
             recorder,
+            mirror_hub,
             xray_verifier: XRayVerifier::default(),
             hc_handles: Mutex::new(Vec::new()),
-            mirror_in_flight: Arc::new(AtomicUsize::new(0)),
         });
         srv.restart_health_checkers();
         srv
@@ -683,32 +698,22 @@ impl IngressServer {
                     Some("ALLOW".into()),
                 );
 
-                // Optional async fire-and-forget Traffic Mirror
-                if let Some((mcfg, Upstream::Pool(mirror_pool))) = &route.mirror {
-                    let should_sample = mcfg.sample_rate >= 1.0
-                        || rand::thread_rng().gen::<f64>() < mcfg.sample_rate;
-                    if should_sample {
-                        let current = self.mirror_in_flight.load(Ordering::Relaxed);
-                        if current < mcfg.max_in_flight {
-                            self.mirror_in_flight.fetch_add(1, Ordering::Relaxed);
-                            self.metrics.inc_mirrored();
-                            tstate.mirrored_to = Some(mcfg.upstream.clone());
-                            let counter = Arc::clone(&self.mirror_in_flight);
-                            let mpool = Arc::clone(mirror_pool);
-                            let mctx = ctx.clone();
-                            let mbody = req_body_bytes.clone();
-                            let mtimeouts = snap.timeouts.clone();
-                            let mtc = trace_ctx.clone();
-                            let mnid = node_id.clone();
-                            tokio::spawn(async move {
-                                let _ = forward_once(&mpool, &mctx, mbody, &mtimeouts, &[], &mtc, &mnid).await;
-                                counter.fetch_sub(1, Ordering::Relaxed);
-                            });
-                        } else {
-                            self.metrics.inc_mirror_dropped();
-                        }
+                // Async fire-and-forget Traffic Mirror & Shadow Diff (`ferry-mirror`)
+                let mut mirror_handle = if !route.mirror_fanout.is_empty() {
+                    let h = route.mirror_fanout.dispatch(
+                        &route.name,
+                        &ctx,
+                        &req_body_bytes,
+                        &self.mirror_hub,
+                        Some(&self.metrics),
+                    );
+                    if !h.dispatched_targets().is_empty() {
+                        tstate.mirrored_to = Some(h.dispatched_targets().join(", "));
                     }
-                }
+                    Some(h)
+                } else {
+                    None
+                };
 
                 // Forward with safe retry + Retry Budget + two-tier SubCluster/BLACKHOLE
                 let mut tried_addrs = Vec::new();
@@ -822,6 +827,9 @@ impl IngressServer {
                                         }
                                     };
                                     ctx.bytes_out = bytes.len() as u64;
+                                    if let Some(mh) = mirror_handle.take() {
+                                        mh.notify_primary(status_u16, ctx.elapsed_ms(), &bytes);
+                                    }
                                     tstate.timeline.end_stage(
                                         "response_transfer",
                                         xfer_t0,

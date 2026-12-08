@@ -3,6 +3,7 @@ use ferry_config::{resolve_secret, FerryConfig};
 use ferry_core::{ClientInfo, GeoInfo, ProxyError, RequestContext, TrafficDirection};
 use ferry_escaper::{is_private_or_metadata_ip, EgressEscaper};
 use ferry_expr::Condition;
+use ferry_mirror::{CompiledMirrorRule, MirrorFanout, MirrorRuleSpec, MirrorTarget};
 use ferry_plugin::{build_plugin, HttpPlugin};
 use ferry_router::{country_to_region, DomainMatcher, GeoResolver, MatchOutcome, TraceStep};
 use http::HeaderMap;
@@ -81,6 +82,7 @@ pub struct CompiledEgressPolicy {
     pub plugin_names: Vec<String>,
     pub escaper_name: String,
     pub escaper: Arc<EgressEscaper>,
+    pub mirror_fanout: MirrorFanout,
 }
 
 pub struct CompiledEgressSnapshot {
@@ -159,6 +161,29 @@ impl CompiledEgressSnapshot {
                 deny_matcher.insert(d, ());
             }
 
+            let mut mirror_rules = Vec::new();
+            for mcfg in pol.all_mirrors() {
+                if let Some(ep) = mcfg.endpoint.as_deref().filter(|s| !s.trim().is_empty()) {
+                    mirror_rules.push(CompiledMirrorRule::compile(MirrorRuleSpec {
+                        target: MirrorTarget::Endpoint {
+                            addr: ep.trim().to_string(),
+                        },
+                        condition: mcfg.condition.clone(),
+                        sample_rate: mcfg.sample_rate,
+                        max_in_flight: mcfg.max_in_flight,
+                        timeout_ms: mcfg.timeout_ms,
+                        mirror_request_body: mcfg.mirror_request_body,
+                        max_body_bytes: mcfg.max_body_bytes,
+                        inject_mirror_headers: mcfg.inject_mirror_headers,
+                        host_rewrite: mcfg.host_rewrite.clone(),
+                        shadow_host_suffix: mcfg.shadow_host_suffix,
+                        strip_headers: mcfg.strip_headers.clone(),
+                        compare_response: mcfg.compare_response,
+                    })?);
+                }
+            }
+            let mirror_fanout = MirrorFanout::new(mirror_rules);
+
             policies_by_listener
                 .entry(pol.listener.clone())
                 .or_default()
@@ -202,6 +227,7 @@ impl CompiledEgressSnapshot {
                     plugin_names: pol.plugins.clone(),
                     escaper_name: pol.escaper.clone(),
                     escaper: Arc::clone(escaper),
+                    mirror_fanout,
                 }));
         }
 
@@ -247,6 +273,7 @@ impl CompiledEgressSnapshot {
                     plugin_names: vec![],
                     escaper_name: esc_name,
                     escaper: esc_arc,
+                    mirror_fanout: MirrorFanout::default(),
                 }));
             }
         }

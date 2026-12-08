@@ -116,17 +116,39 @@ pub fn validate_config(cfg: &FerryConfig) -> Result<(), ProxyError> {
                 )));
             }
         }
-        if let Some(mirror) = &route.mirror {
-            if !cfg.upstreams.contains_key(&mirror.upstream) {
+        for mirror in route.all_mirrors() {
+            let has_endpoint = mirror
+                .endpoint
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            if mirror.upstream.is_empty() && !has_endpoint {
+                return Err(ProxyError::Config(format!(
+                    "route '{rname}' mirror must specify either 'upstream' or 'endpoint'"
+                )));
+            }
+            if !mirror.upstream.is_empty() && !cfg.upstreams.contains_key(&mirror.upstream) {
                 return Err(ProxyError::Config(format!(
                     "route '{rname}' mirror references unknown upstream '{}'",
                     mirror.upstream
                 )));
             }
+            if let Some(ep) = &mirror.endpoint {
+                if !ep.contains(':') {
+                    return Err(ProxyError::Config(format!(
+                        "route '{rname}' mirror endpoint '{ep}' must be host:port"
+                    )));
+                }
+            }
             if !(0.0..=1.0).contains(&mirror.sample_rate) {
                 return Err(ProxyError::Config(format!(
                     "route '{rname}' mirror sample_rate must be in [0.0, 1.0]"
                 )));
+            }
+            if let Some(mcond) = &mirror.condition {
+                Condition::compile(mcond).map_err(|e| {
+                    ProxyError::Config(format!("route '{rname}' mirror invalid condition: {e}"))
+                })?;
             }
         }
     }
@@ -193,6 +215,30 @@ pub fn validate_config(cfg: &FerryConfig) -> Result<(), ProxyError> {
             Condition::compile(cond).map_err(|e| {
                 ProxyError::Config(format!("egress policy '{pname}' invalid condition: {e}"))
             })?;
+        }
+        for mirror in pol.all_mirrors() {
+            let Some(ep) = mirror.endpoint.as_deref().filter(|s| !s.trim().is_empty()) else {
+                return Err(ProxyError::Config(format!(
+                    "egress policy '{pname}' mirror requires 'endpoint = \"host:port\"'"
+                )));
+            };
+            if !ep.contains(':') {
+                return Err(ProxyError::Config(format!(
+                    "egress policy '{pname}' mirror endpoint '{ep}' must be host:port"
+                )));
+            }
+            if !(0.0..=1.0).contains(&mirror.sample_rate) {
+                return Err(ProxyError::Config(format!(
+                    "egress policy '{pname}' mirror sample_rate must be in [0.0, 1.0]"
+                )));
+            }
+            if let Some(mcond) = &mirror.condition {
+                Condition::compile(mcond).map_err(|e| {
+                    ProxyError::Config(format!(
+                        "egress policy '{pname}' mirror invalid condition: {e}"
+                    ))
+                })?;
+            }
         }
     }
 

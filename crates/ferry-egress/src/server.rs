@@ -11,6 +11,7 @@ use ferry_core::{
 use ferry_escaper::{
     is_private_or_metadata_ip, resolve_and_verify_target_detailed, ConnectTraceMeta, EgressEscaper,
 };
+use ferry_mirror::MirrorStatsHub;
 use ferry_trace::{
     convert_trace_steps, format_proxy_status, format_server_timing, redact_header_map,
     DomainTraceDetail, FlightRecorder, MatchStepRecord, RequestTimeline, RequestTrace,
@@ -35,6 +36,7 @@ pub struct EgressServer {
     audit: Arc<ArcSwap<AuditEngine>>,
     metrics: Arc<MetricsStore>,
     recorder: Arc<FlightRecorder>,
+    mirror_hub: Arc<MirrorStatsHub>,
     xray_verifier: XRayVerifier,
 }
 
@@ -73,11 +75,28 @@ impl EgressServer {
         metrics: Arc<MetricsStore>,
         recorder: Arc<FlightRecorder>,
     ) -> Arc<Self> {
+        Self::with_observability(
+            snapshot,
+            audit,
+            metrics,
+            recorder,
+            Arc::new(MirrorStatsHub::default()),
+        )
+    }
+
+    pub fn with_observability(
+        snapshot: Arc<ArcSwap<CompiledEgressSnapshot>>,
+        audit: Arc<ArcSwap<AuditEngine>>,
+        metrics: Arc<MetricsStore>,
+        recorder: Arc<FlightRecorder>,
+        mirror_hub: Arc<MirrorStatsHub>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             snapshot,
             audit,
             metrics,
             recorder,
+            mirror_hub,
             xray_verifier: XRayVerifier::default(),
         })
     }
@@ -783,6 +802,18 @@ impl EgressServer {
                 trace_ctx.next_via(&node_id),
             );
 
+        let mirror_handle = if !policy.mirror_fanout.is_empty() {
+            Some(policy.mirror_fanout.dispatch(
+                &policy.name,
+                &ctx,
+                &body_bytes,
+                &self.mirror_hub,
+                Some(&self.metrics),
+            ))
+        } else {
+            None
+        };
+
         let built_req = out_req.body(Full::new(body_bytes)).unwrap();
 
         match sender.send_request(built_req).await {
@@ -796,6 +827,9 @@ impl EgressServer {
                     .map(|c| c.to_bytes())
                     .unwrap_or_default();
                 ctx.bytes_out = bytes.len() as u64;
+                if let Some(mh) = mirror_handle {
+                    mh.notify_primary(sc.as_u16(), ctx.elapsed_ms(), &bytes);
+                }
                 tstate.timeline.end_stage(
                     "http_forward",
                     fwd_t0,

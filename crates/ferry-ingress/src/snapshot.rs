@@ -1,10 +1,11 @@
 use ferry_cache::{CacheSpec, Singleflight, TieredCache};
 use ferry_config::validate::parse_cidr_or_ip;
 use ferry_config::{
-    validate_config, FallbackConfig, FerryConfig, MirrorConfig, RouteCacheConfig, TimeoutConfig,
+    validate_config, FallbackConfig, FerryConfig, RouteCacheConfig, TimeoutConfig,
 };
 use ferry_core::{AtomicPosture, BufferingMode, ClientInfo, GeoInfo, ProxyError, RequestContext};
 use ferry_expr::Condition;
+use ferry_mirror::{CompiledMirrorRule, MirrorFanout, MirrorRuleSpec, MirrorTarget};
 use ferry_plugin::{build_plugin_with_posture, HttpPlugin};
 use ferry_router::{
     country_to_region, CidrMatcher, DomainMatcher, GeoResolver, MatchOutcome, PathRouter, TraceStep,
@@ -52,7 +53,7 @@ pub struct CompiledRoute {
     pub upstream_name: String,
     pub upstream: Upstream,
     pub cache: Option<(RouteCacheConfig, Arc<TieredCache>)>,
-    pub mirror: Option<(MirrorConfig, Upstream)>,
+    pub mirror_fanout: MirrorFanout,
     pub fallback: Option<FallbackConfig>,
 }
 
@@ -229,10 +230,40 @@ impl CompiledIngressSnapshot {
                     ProxyError::Config(format!("missing upstream '{}'", rcfg.upstream))
                 })?
                 .clone();
-            let mirror = rcfg
-                .mirror
-                .as_ref()
-                .and_then(|m| upstreams.get(&m.upstream).map(|u| (m.clone(), u.clone())));
+            let mut mirror_rules = Vec::new();
+            for mcfg in rcfg.all_mirrors() {
+                let mtarget = if let Some(ep) =
+                    mcfg.endpoint.as_deref().filter(|s| !s.trim().is_empty())
+                {
+                    Some(MirrorTarget::Endpoint {
+                        addr: ep.trim().to_string(),
+                    })
+                } else if let Some(Upstream::Pool(mpool)) = upstreams.get(&mcfg.upstream) {
+                    Some(MirrorTarget::Pool {
+                        name: mcfg.upstream.clone(),
+                        pool: Arc::clone(mpool),
+                    })
+                } else {
+                    None
+                };
+                if let Some(target) = mtarget {
+                    mirror_rules.push(CompiledMirrorRule::compile(MirrorRuleSpec {
+                        target,
+                        condition: mcfg.condition.clone(),
+                        sample_rate: mcfg.sample_rate,
+                        max_in_flight: mcfg.max_in_flight,
+                        timeout_ms: mcfg.timeout_ms,
+                        mirror_request_body: mcfg.mirror_request_body,
+                        max_body_bytes: mcfg.max_body_bytes,
+                        inject_mirror_headers: mcfg.inject_mirror_headers,
+                        host_rewrite: mcfg.host_rewrite.clone(),
+                        shadow_host_suffix: mcfg.shadow_host_suffix,
+                        strip_headers: mcfg.strip_headers.clone(),
+                        compare_response: mcfg.compare_response,
+                    })?);
+                }
+            }
+            let mirror_fanout = MirrorFanout::new(mirror_rules);
             let cache = rcfg
                 .cache
                 .as_ref()
@@ -279,7 +310,7 @@ impl CompiledIngressSnapshot {
                     upstream_name: rcfg.upstream.clone(),
                     upstream,
                     cache,
-                    mirror,
+                    mirror_fanout,
                     fallback: rcfg.fallback.clone(),
                 }));
         }
@@ -572,7 +603,14 @@ impl CompiledIngressSnapshot {
                 plugins: active_plugins,
                 tags: ctx.tags,
                 condition: route.condition.as_ref().map(|c| c.source().to_string()),
-                mirror_upstream: route.mirror.as_ref().map(|(m, _)| m.upstream.clone()),
+                mirror_upstream: {
+                    let targets = route.mirror_fanout.target_names();
+                    if targets.is_empty() {
+                        None
+                    } else {
+                        Some(targets.join(", "))
+                    }
+                },
                 trace,
             }
         } else {
