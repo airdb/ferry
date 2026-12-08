@@ -1,12 +1,14 @@
 use crate::admin::handle_admin_request;
+use crate::rbac::AdminRbac;
 use arc_swap::ArcSwap;
-use ferry_audit::{AuditEngine, AuditSpec, FailMode, IcapConfig};
+use ferry_audit::{AuditEngine, AuditSpec, DlpMode, DlpSpec, FailMode, IcapConfig};
 use ferry_config::{AuditConfig, FerryConfig, FileConfigStore};
 use ferry_core::{AtomicPosture, MetricsStore, ProxyError};
 use ferry_egress::{CompiledEgressSnapshot, EgressServer};
 use ferry_ingress::{CompiledIngressSnapshot, IngressServer};
 use ferry_mirror::MirrorStatsHub;
 use ferry_trace::FlightRecorder;
+use ferry_transport::{HttpKeepAlivePool, L4StreamManager};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
@@ -29,6 +31,15 @@ fn build_audit_engine(cfg: &AuditConfig, posture: Arc<AtomicPosture>) -> Arc<Aud
     } else {
         FailMode::Open
     };
+    let dlp = DlpSpec {
+        enabled: cfg.dlp.enabled,
+        mode: DlpMode::parse_str(&cfg.dlp.mode).unwrap_or(DlpMode::Block),
+        inspect_ingress: cfg.dlp.inspect_ingress,
+        inspect_egress: cfg.dlp.inspect_egress,
+        max_scan_bytes: cfg.dlp.max_scan_bytes,
+        detectors: cfg.dlp.detectors.clone(),
+        custom_patterns: cfg.dlp.custom_patterns.clone(),
+    };
     Arc::new(AuditEngine::with_posture(
         AuditSpec {
             enabled: cfg.enabled,
@@ -39,6 +50,7 @@ fn build_audit_engine(cfg: &AuditConfig, posture: Arc<AtomicPosture>) -> Arc<Aud
             hash_chain: cfg.hash_chain,
             icap,
             icap_fail_mode,
+            dlp,
         },
         posture,
     ))
@@ -48,55 +60,81 @@ pub struct FerryEngine {
     ingress_snapshot: Arc<ArcSwap<CompiledIngressSnapshot>>,
     egress_snapshot: Arc<ArcSwap<CompiledEgressSnapshot>>,
     audit_engine: Arc<ArcSwap<AuditEngine>>,
+    admin_rbac: ArcSwap<AdminRbac>,
+    l4_manager: ArcSwap<L4StreamManager>,
     ingress_server: Arc<IngressServer>,
     egress_server: Arc<EgressServer>,
     metrics: Arc<MetricsStore>,
     posture: Arc<AtomicPosture>,
     recorder: Arc<FlightRecorder>,
     mirror_hub: Arc<MirrorStatsHub>,
+    conn_pool: Arc<HttpKeepAlivePool>,
 }
 
 impl FerryEngine {
     pub fn new(mut cfg: FerryConfig) -> Result<Arc<Self>, ProxyError> {
         cfg.normalize();
         let posture = Arc::new(AtomicPosture::default());
-        let recorder = Arc::new(FlightRecorder::default());
+        let recorder = Arc::new(FlightRecorder::new(
+            cfg.trace.max_entries,
+            cfg.trace.slow_threshold_ms,
+        ));
         let mirror_hub = Arc::new(MirrorStatsHub::default());
+        let conn_pool = Arc::new(HttpKeepAlivePool::default());
+        let rbac_compiled = Arc::new(AdminRbac::compile(&cfg.admin)?);
         let audit = build_audit_engine(&cfg.audit, Arc::clone(&posture));
-        let egress_compiled = Arc::new(CompiledEgressSnapshot::compile(&cfg)?);
-        let ingress_compiled =
-            Arc::new(CompiledIngressSnapshot::compile_with_posture(cfg, Arc::clone(&posture))?);
+        let audit_engine = Arc::new(ArcSwap::from(audit));
+        let egress_compiled = Arc::new(CompiledEgressSnapshot::compile_with_runtime(
+            &cfg,
+            Arc::clone(&posture),
+            Some(Arc::clone(&audit_engine)),
+        )?);
+        let ingress_compiled = Arc::new(CompiledIngressSnapshot::compile_with_runtime(
+            cfg,
+            Arc::clone(&posture),
+            Some(Arc::clone(&audit_engine)),
+        )?);
+        let l4_compiled = Arc::new(L4StreamManager::compile(
+            &ingress_compiled.config,
+            &ingress_compiled.upstreams,
+        )?);
 
         let metrics = Arc::new(MetricsStore::new());
         let ingress_snapshot = Arc::new(ArcSwap::from(ingress_compiled));
         let egress_snapshot = Arc::new(ArcSwap::from(egress_compiled));
-        let audit_engine = Arc::new(ArcSwap::from(audit));
+        let admin_rbac = ArcSwap::from(rbac_compiled);
+        let l4_manager = ArcSwap::from(l4_compiled);
 
-        let ingress_server = IngressServer::with_observability(
+        let ingress_server = IngressServer::with_full_runtime(
             Arc::clone(&ingress_snapshot),
             Arc::clone(&audit_engine),
             Arc::clone(&metrics),
             Arc::clone(&recorder),
             Arc::clone(&mirror_hub),
+            Arc::clone(&conn_pool),
         );
-        let egress_server = EgressServer::with_observability(
+        let egress_server = EgressServer::with_full_runtime(
             Arc::clone(&egress_snapshot),
             Arc::clone(&audit_engine),
             Arc::clone(&metrics),
             Arc::clone(&recorder),
             Arc::clone(&mirror_hub),
+            Arc::clone(&conn_pool),
         );
 
         Ok(Arc::new(Self {
             ingress_snapshot,
             egress_snapshot,
             audit_engine,
+            admin_rbac,
+            l4_manager,
             ingress_server,
             egress_server,
             metrics,
             posture,
             recorder,
             mirror_hub,
+            conn_pool,
         }))
     }
 
@@ -128,19 +166,46 @@ impl FerryEngine {
         &self.mirror_hub
     }
 
-    /// Atomic zero-downtime hot reload for Ingress, Egress, and Audit Engine (preserving runtime SecurityPosture).
+    pub fn conn_pool(&self) -> &Arc<HttpKeepAlivePool> {
+        &self.conn_pool
+    }
+
+    pub fn admin_rbac(&self) -> Arc<AdminRbac> {
+        self.admin_rbac.load_full()
+    }
+
+    pub fn l4_streams(&self) -> Arc<L4StreamManager> {
+        self.l4_manager.load_full()
+    }
+
+    /// Atomic zero-downtime hot reload for Ingress, Egress, L4 Streams, Admin RBAC, and Audit Engine (preserving runtime SecurityPosture).
     pub fn reload_config(&self, mut new_cfg: FerryConfig) -> Result<(), ProxyError> {
         new_cfg.normalize();
+        let new_rbac = Arc::new(AdminRbac::compile(&new_cfg.admin)?);
         let new_audit = build_audit_engine(&new_cfg.audit, Arc::clone(&self.posture));
-        let egress_compiled = Arc::new(CompiledEgressSnapshot::compile(&new_cfg)?);
-        let ingress_compiled = Arc::new(CompiledIngressSnapshot::compile_with_posture(
+        let egress_compiled = Arc::new(CompiledEgressSnapshot::compile_with_runtime(
+            &new_cfg,
+            Arc::clone(&self.posture),
+            Some(Arc::clone(&self.audit_engine)),
+        )?);
+        let trace_max = new_cfg.trace.max_entries;
+        let trace_slow = new_cfg.trace.slow_threshold_ms;
+        let ingress_compiled = Arc::new(CompiledIngressSnapshot::compile_with_runtime(
             new_cfg,
             Arc::clone(&self.posture),
+            Some(Arc::clone(&self.audit_engine)),
+        )?);
+        let l4_compiled = Arc::new(L4StreamManager::compile(
+            &ingress_compiled.config,
+            &ingress_compiled.upstreams,
         )?);
 
+        self.recorder.update_limits(trace_max, trace_slow);
         self.ingress_snapshot.store(Arc::clone(&ingress_compiled));
         self.egress_snapshot.store(egress_compiled);
         self.audit_engine.store(new_audit);
+        self.admin_rbac.store(new_rbac);
+        self.l4_manager.store(l4_compiled);
         self.ingress_server.restart_health_checkers();
         self.metrics.inc_reloads();
 
@@ -168,6 +233,9 @@ impl FerryEngine {
 
         // 2. Egress domain (`ferry-egress` -> `ferry-escaper`)
         tasks.extend(self.egress_server.spawn_listeners(&shutdown_rx)?);
+
+        // 2b. L4 TCP/UDP transparent stream proxies (`ferry-transport::l4`)
+        tasks.extend(self.l4_streams().spawn_listeners(&shutdown_rx)?);
 
         // 3. Embedded Admin UI & Prometheus `/metrics`
         if let Some(admin_addr_str) = snap.config.basic.admin_addr.clone() {

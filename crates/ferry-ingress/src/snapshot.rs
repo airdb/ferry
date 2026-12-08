@@ -1,15 +1,18 @@
+use arc_swap::ArcSwap;
+use ferry_audit::AuditEngine;
 use ferry_cache::{CacheSpec, Singleflight, TieredCache};
 use ferry_config::validate::parse_cidr_or_ip;
 use ferry_config::{
-    validate_config, FallbackConfig, FerryConfig, RouteCacheConfig, TimeoutConfig,
+    resolve_secret, validate_config, FallbackConfig, FerryConfig, RouteCacheConfig, TimeoutConfig,
 };
 use ferry_core::{AtomicPosture, BufferingMode, ClientInfo, GeoInfo, ProxyError, RequestContext};
 use ferry_expr::Condition;
 use ferry_mirror::{CompiledMirrorRule, MirrorFanout, MirrorRuleSpec, MirrorTarget};
-use ferry_plugin::{build_plugin_with_posture, HttpPlugin};
+use ferry_plugin::{build_plugin_with_runtime, HttpPlugin};
 use ferry_router::{
     country_to_region, CidrMatcher, DomainMatcher, GeoResolver, MatchOutcome, PathRouter, TraceStep,
 };
+use ferry_trace::{XRayVerifier, DEFAULT_XRAY_CLOCK_SKEW_SECS};
 use ferry_transport::build_tls_acceptor;
 use ferry_upstream::Upstream;
 use http::{HeaderMap, HeaderName, HeaderValue};
@@ -70,6 +73,8 @@ pub struct CompiledIngressSnapshot {
     pub caches: BTreeMap<String, Arc<TieredCache>>,
     pub singleflight: Arc<Singleflight>,
     pub tls_acceptors: BTreeMap<String, TlsAcceptor>,
+    pub xray_verifier: XRayVerifier,
+    pub max_hops: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -121,11 +126,30 @@ impl CompiledIngressSnapshot {
     }
 
     pub fn compile_with_posture(
+        cfg: FerryConfig,
+        posture: Arc<AtomicPosture>,
+    ) -> Result<Self, ProxyError> {
+        Self::compile_with_runtime(cfg, posture, None)
+    }
+
+    pub fn compile_with_runtime(
         mut cfg: FerryConfig,
         posture: Arc<AtomicPosture>,
+        audit: Option<Arc<ArcSwap<AuditEngine>>>,
     ) -> Result<Self, ProxyError> {
         cfg.normalize();
         validate_config(&cfg)?;
+
+        let resolved_hmac = match &cfg.trace.hmac_secret {
+            Some(raw) => Some(resolve_secret(raw)?.into_bytes()),
+            None => None,
+        };
+        let xray_verifier = XRayVerifier::new(
+            resolved_hmac,
+            DEFAULT_XRAY_CLOCK_SKEW_SECS,
+            &cfg.trace.trusted_cidrs,
+        );
+        let max_hops = cfg.trace.max_hops;
 
         let mut geo_resolver = GeoResolver::new(cfg.geo.trusted_country_header.clone());
         for entry in &cfg.geo.cidrs {
@@ -180,7 +204,7 @@ impl CompiledIngressSnapshot {
         for (name, pcfg) in &cfg.plugins {
             plugins_map.insert(
                 name.clone(),
-                build_plugin_with_posture(name, pcfg, Arc::clone(&posture))?,
+                build_plugin_with_runtime(name, pcfg, Arc::clone(&posture), audit.clone())?,
             );
         }
 
@@ -359,6 +383,8 @@ impl CompiledIngressSnapshot {
             caches,
             singleflight,
             tls_acceptors,
+            xray_verifier,
+            max_hops,
         })
     }
 

@@ -6,12 +6,21 @@ use std::collections::BTreeMap;
 pub struct FerryConfig {
     #[serde(default)]
     pub basic: BasicConfig,
+    /// Admin Control Plane (`:9090`) authentication & role-based access control (`admin` | `ops` | `sec` | `auditor`)
+    #[serde(default)]
+    pub admin: AdminAuthConfig,
     /// GeoIP / Country / Macro-region mapping for multinational routing (by country / region)
     #[serde(default)]
     pub geo: GeoConfig,
     /// Dedicated compliance audit & egress departure accounting (`ferry-audit`)
     #[serde(default)]
     pub audit: AuditConfig,
+    /// Unified FlightRecorder, Live Tap & X-Ray Trace security (`ferry-trace`)
+    #[serde(default)]
+    pub trace: TraceConfig,
+    /// L4 TCP / UDP transparent stream proxies (`ferry-transport::l4`)
+    #[serde(default)]
+    pub streams: BTreeMap<String, StreamProxyConfig>,
     /// Explicit Ingress section (optional; merged into top-level fields by `normalize()`)
     #[serde(default)]
     pub ingress: Option<IngressSection>,
@@ -33,6 +42,28 @@ pub struct FerryConfig {
     pub storages: BTreeMap<String, CacheStorageConfig>,
     #[serde(default)]
     pub certificates: BTreeMap<String, CertificateConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AdminAuthConfig {
+    /// Enforce authentication & RBAC on Admin `:9090` (`GET /ping` and `/favicon.*` always stay open for healthchecks)
+    #[serde(default)]
+    pub require_auth: bool,
+    /// Allow unauthenticated Prometheus scraping of `GET /metrics` even when `require_auth = true`
+    #[serde(default)]
+    pub public_metrics: bool,
+    /// Map of `<token_or_env://VAR_or_file://PATH> -> <role>` (`"admin" | "ops" | "sec" | "auditor"`)
+    #[serde(default)]
+    pub tokens: BTreeMap<String, String>,
+    /// Map of `<username> -> { password = "<secret_or_env://VAR>", role = "<role>" }` for HTTP Basic Auth
+    #[serde(default)]
+    pub users: BTreeMap<String, AdminUserConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminUserConfig {
+    pub password: String,
+    pub role: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +136,9 @@ pub struct AuditConfig {
     /// Failure policy when external ICAP server is unreachable: "open" | "closed"
     #[serde(default = "default_fail_open")]
     pub icap_fail_mode: String,
+    /// Prompt / Sensitive Data Loss Prevention (DLP) scanner linked with `ferry-audit`
+    #[serde(default)]
+    pub dlp: AuditDlpConfig,
 }
 
 impl Default for AuditConfig {
@@ -118,8 +152,95 @@ impl Default for AuditConfig {
             hash_chain: true,
             icap: None,
             icap_fail_mode: default_fail_open(),
+            dlp: AuditDlpConfig::default(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditDlpConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Action mode: `"block"` | `"mask"` | `"audit_only"` (`audit_only` auto-escalates to `block` in Wartime/Lockdown)
+    #[serde(default = "default_dlp_mode")]
+    pub mode: String,
+    #[serde(default = "default_true")]
+    pub inspect_ingress: bool,
+    #[serde(default = "default_true")]
+    pub inspect_egress: bool,
+    #[serde(default = "default_256kb")]
+    pub max_scan_bytes: usize,
+    #[serde(default = "default_dlp_detectors")]
+    pub detectors: Vec<String>,
+    #[serde(default)]
+    pub custom_patterns: BTreeMap<String, String>,
+}
+
+impl Default for AuditDlpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: default_dlp_mode(),
+            inspect_ingress: true,
+            inspect_egress: true,
+            max_scan_bytes: default_256kb(),
+            detectors: default_dlp_detectors(),
+            custom_patterns: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraceConfig {
+    #[serde(default = "default_trace_max_entries")]
+    pub max_entries: usize,
+    #[serde(default = "default_trace_slow_ms")]
+    pub slow_threshold_ms: f64,
+    #[serde(default = "default_trace_max_hops")]
+    pub max_hops: u32,
+    #[serde(default = "default_trace_trusted_cidrs")]
+    pub trusted_cidrs: Vec<String>,
+    /// Optional HMAC-SHA256 secret (supports `env://` / `file://`) for public `X-Ferry-Trace: ts=...,sig=...`
+    #[serde(default)]
+    pub hmac_secret: Option<String>,
+}
+
+impl Default for TraceConfig {
+    fn default() -> Self {
+        Self {
+            max_entries: default_trace_max_entries(),
+            slow_threshold_ms: default_trace_slow_ms(),
+            max_hops: default_trace_max_hops(),
+            trusted_cidrs: default_trace_trusted_cidrs(),
+            hmac_secret: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamProxyConfig {
+    /// `"tcp"` | `"udp"`
+    #[serde(default = "default_tcp_proto")]
+    pub protocol: String,
+    /// Local listen `ip:port`
+    pub listen: String,
+    /// Optional reference to an `[upstreams.<name>]` (`type = "upstream_pool"`)
+    #[serde(default)]
+    pub upstream: Option<String>,
+    /// Inline L4 backend targets (`[{ addr = "10.0.0.10:5432", weight = 10 }]`)
+    #[serde(default)]
+    pub targets: Vec<TargetConfig>,
+    /// Prepend HAProxy `PROXY TCP4/TCP6 ...` v1 header on outbound TCP connections
+    #[serde(default)]
+    pub proxy_protocol_v1: bool,
+    #[serde(default)]
+    pub allow_cidrs: Vec<String>,
+    #[serde(default)]
+    pub deny_cidrs: Vec<String>,
+    #[serde(default = "default_3")]
+    pub connect_timeout_secs: u64,
+    #[serde(default = "default_60")]
+    pub idle_timeout_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -481,9 +602,12 @@ pub enum UpstreamConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpstreamPoolConfig {
     #[serde(default = "default_lb")]
-    pub lb: String, // swrr | wlc | consistent_hash
+    pub lb: String, // swrr | wlc | consistent_hash | priority_failover
     #[serde(default)]
     pub consistent_hash_key: Option<String>, // client_ip | path | header:<name>
+    /// Deterministic multi-model / multi-provider failover priority order of subcluster names
+    #[serde(default)]
+    pub failover_order: Vec<String>,
     #[serde(default = "default_scheme")]
     pub scheme: String, // http | https
     #[serde(default)]
@@ -506,6 +630,18 @@ pub struct UpstreamPoolConfig {
 pub struct SubClusterConfig {
     #[serde(default)]
     pub targets: Vec<TargetConfig>,
+    /// Optional LLM model name rewrite when failing over to this provider subcluster (e.g. `"gpt-4o-mini"` / `"qwen2.5-72b"`)
+    #[serde(default)]
+    pub model_override: Option<String>,
+    /// Optional upstream HTTP `Host` header override for virtual-hosted LLM providers
+    #[serde(default)]
+    pub host_override: Option<String>,
+    /// Optional upstream provider API Key (`env://...` / `file://...`) injected as `Authorization: Bearer <key>`
+    #[serde(default)]
+    pub api_key: Option<String>,
+    /// Optional URI path rewrite when failing over to a provider with a different endpoint path
+    #[serde(default)]
+    pub path_override: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -513,6 +649,14 @@ pub struct TargetConfig {
     pub addr: String,
     #[serde(default = "default_weight")]
     pub weight: u32,
+    #[serde(default)]
+    pub model_override: Option<String>,
+    #[serde(default)]
+    pub host_override: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub path_override: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -709,6 +853,53 @@ pub enum PluginConfig {
         #[serde(default = "default_200")]
         status_code: u16,
     },
+    /// Prompt / Sensitive Data Loss Prevention (DLP: `"block"` | `"mask"` | `"audit_only"`)
+    Dlp {
+        #[serde(default)]
+        condition: Option<String>,
+        #[serde(default = "default_dlp_mode")]
+        mode: String,
+        #[serde(default = "default_256kb")]
+        max_scan_bytes: usize,
+        #[serde(default = "default_dlp_detectors")]
+        detectors: Vec<String>,
+        #[serde(default)]
+        custom_patterns: BTreeMap<String, String>,
+    },
+    /// AI / LLM Token-Level Quota Rate Limiting (RPM + TPM with post-response usage reconciliation)
+    LlmQuota {
+        #[serde(default)]
+        condition: Option<String>,
+        /// Key dimension(s), e.g. `"tenant"`, `"user"`, `"api_key"`, `"model"`, `"tenant+model"`
+        #[serde(default = "default_llm_quota_key")]
+        key: String,
+        /// Requests Per Minute limit (`0` = unlimited)
+        #[serde(default)]
+        rpm: u64,
+        /// Tokens Per Minute limit (`0` = unlimited)
+        #[serde(default)]
+        tpm: u64,
+        /// Optional token burst capacity (defaults to `tpm`)
+        #[serde(default)]
+        burst_tokens: Option<u64>,
+        #[serde(default = "default_max_entries")]
+        max_entries: usize,
+        #[serde(default = "default_true")]
+        emit_headers: bool,
+    },
+    /// Dynamic HTTP Response Compression (`zstd`, `br`, `gzip` with `Accept-Encoding` negotiation)
+    Compress {
+        #[serde(default)]
+        condition: Option<String>,
+        #[serde(default = "default_compress_algos")]
+        algorithms: Vec<String>,
+        #[serde(default = "default_256_usize")]
+        min_bytes: usize,
+        #[serde(default)]
+        level: Option<u32>,
+        #[serde(default = "default_compress_mimes")]
+        mime_types: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -813,6 +1004,62 @@ fn default_600() -> u64 {
 }
 fn default_1mb() -> usize {
     1024 * 1024
+}
+fn default_256kb() -> usize {
+    256 * 1024
+}
+fn default_256_usize() -> usize {
+    256
+}
+fn default_dlp_mode() -> String {
+    "block".into()
+}
+fn default_dlp_detectors() -> Vec<String> {
+    vec![
+        "api_key".into(),
+        "cloud_credential".into(),
+        "private_key".into(),
+        "credit_card".into(),
+        "cn_id".into(),
+    ]
+}
+fn default_llm_quota_key() -> String {
+    "tenant".into()
+}
+fn default_compress_algos() -> Vec<String> {
+    vec!["zstd".into(), "br".into(), "gzip".into()]
+}
+fn default_compress_mimes() -> Vec<String> {
+    vec![
+        "text/".into(),
+        "application/json".into(),
+        "application/javascript".into(),
+        "application/xml".into(),
+        "application/xhtml+xml".into(),
+        "image/svg+xml".into(),
+        "application/wasm".into(),
+    ]
+}
+fn default_trace_max_entries() -> usize {
+    500
+}
+fn default_trace_slow_ms() -> f64 {
+    500.0
+}
+fn default_trace_max_hops() -> u32 {
+    8
+}
+fn default_trace_trusted_cidrs() -> Vec<String> {
+    vec![
+        "127.0.0.1/32".into(),
+        "::1/128".into(),
+        "10.0.0.0/8".into(),
+        "172.16.0.0/12".into(),
+        "192.168.0.0/16".into(),
+    ]
+}
+fn default_tcp_proto() -> String {
+    "tcp".into()
 }
 fn default_fail_open() -> String {
     "open".into()

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 chrono.workspace = true
+dashmap.workspace = true
 ferry-core.workspace = true
 ferry-router.workspace = true
 hmac.workspace = true
@@ -14,4 +15,5 @@ ipnet.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 sha2.workspace = true
+tokio.workspace = true
 uuid.workspace = true

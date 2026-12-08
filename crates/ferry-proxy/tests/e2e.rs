@@ -290,3 +290,434 @@ escaper = "reloaded"
     let _ = tx.send(true);
     let _ = srv_handle.await;
 }
+
+#[tokio::test]
+async fn test_ai_dlp_tpm_failover_compression_and_l4_tcp_udp() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UdpSocket;
+
+    // 1. Primary LLM mock: always returns 429 Too Many Requests to trigger Multi-Model Failover!
+    let primary_llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_llm_addr = primary_llm_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = primary_llm_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(|_req: Request<Incoming>| async move {
+                    let resp = Response::builder()
+                        .status(StatusCode::TOO_MANY_REQUESTS)
+                        .body(Full::new(Bytes::from_static(b"upstream-rate-limit")))
+                        .unwrap();
+                    Ok::<_, std::convert::Infallible>(resp)
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    // 2. Fallback LLM mock: echoes received body (verifying DLP mask + JSON `model` rewrite) & returns `usage.total_tokens = 90`!
+    let backup_llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup_llm_addr = backup_llm_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = backup_llm_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    let req_json: serde_json::Value =
+                        serde_json::from_slice(&body).unwrap_or_default();
+                    let reply = serde_json::json!({
+                        "received_model": req_json.get("model"),
+                        "received_prompt": req_json.get("prompt"),
+                        "padding": "compressible-json-response-payload-".repeat(12),
+                        "usage": {
+                            "prompt_tokens": 20,
+                            "completion_tokens": 70,
+                            "total_tokens": 90
+                        }
+                    });
+                    let resp = Response::builder()
+                        .status(StatusCode::OK)
+                        .header(http::header::CONTENT_TYPE, "application/json")
+                        .body(Full::new(Bytes::from(serde_json::to_vec(&reply).unwrap())))
+                        .unwrap();
+                    Ok::<_, std::convert::Infallible>(resp)
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    // 3. L4 TCP mock backend (reads PROXY protocol v1 line + payload and echoes back)
+    let tcp_backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_backend_addr = tcp_backend.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = tcp_backend.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                if let Ok(n) = s.read(&mut buf).await {
+                    let _ = s.write_all(&buf[..n]).await;
+                    let _ = s.shutdown().await;
+                }
+            });
+        }
+    });
+
+    // 4. L4 UDP mock backend (echoes datagrams prefixed with `udp-pong:`)
+    let udp_backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_backend_addr = udp_backend.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        while let Ok((n, peer)) = udp_backend.recv_from(&mut buf).await {
+            let reply = format!("udp-pong:{}", String::from_utf8_lossy(&buf[..n]));
+            let _ = udp_backend.send_to(reply.as_bytes(), peer).await;
+        }
+    });
+
+    let proxy_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_probe.local_addr().unwrap();
+    drop(proxy_probe);
+
+    let admin_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_probe.local_addr().unwrap();
+    drop(admin_probe);
+
+    let l4_tcp_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let l4_tcp_addr = l4_tcp_probe.local_addr().unwrap();
+    drop(l4_tcp_probe);
+
+    let l4_udp_probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let l4_udp_addr = l4_udp_probe.local_addr().unwrap();
+    drop(l4_udp_probe);
+
+    let toml_cfg = format!(
+        r#"
+[basic]
+name = "ferry-agw-e2e"
+admin_addr = "{admin_addr}"
+
+[listeners.http]
+addr = "{proxy_addr}"
+
+[plugins.prompt_dlp]
+category = "dlp"
+mode = "mask"
+detectors = ["api_key"]
+
+[plugins.ai_quota]
+category = "llm_quota"
+key = "tenant"
+rpm = 10
+tpm = 100
+
+[plugins.resp_compress]
+category = "compress"
+algorithms = ["zstd", "br", "gzip"]
+min_bytes = 64
+
+[upstreams.llm_cluster]
+type = "upstream_pool"
+lb = "priority_failover"
+failover_order = ["primary_openai", "backup_qwen"]
+retry = {{ max_tries = 2, budget_ratio = 1.0, on = ["http_429", "http_503"], allow_non_idempotent = true }}
+
+[upstreams.llm_cluster.subclusters.primary_openai]
+model_override = "gpt-4o"
+targets = [{{ addr = "{primary_llm_addr}", weight = 10 }}]
+
+[upstreams.llm_cluster.subclusters.backup_qwen]
+model_override = "qwen2.5-72b"
+targets = [{{ addr = "{backup_llm_addr}", weight = 10 }}]
+
+[routes.llm]
+listener = "http"
+hosts = ["ai.acme.test"]
+path_prefix = "/v1/"
+plugins = ["prompt_dlp", "ai_quota", "resp_compress"]
+upstream = "llm_cluster"
+
+[streams.tcp_pp]
+protocol = "tcp"
+listen = "{l4_tcp_addr}"
+proxy_protocol_v1 = true
+targets = [{{ addr = "{tcp_backend_addr}", weight = 10 }}]
+
+[streams.udp_dns]
+protocol = "udp"
+listen = "{l4_udp_addr}"
+targets = [{{ addr = "{udp_backend_addr}", weight = 10 }}]
+"#
+    );
+
+    let cfg: FerryConfig = toml::from_str(&toml_cfg).unwrap();
+    let engine = FerryEngine::new(cfg).unwrap();
+    let (tx, rx) = watch::channel(false);
+    let srv_eng = Arc::clone(&engine);
+    let srv_handle = tokio::spawn(async move {
+        let _ = srv_eng.serve(None, rx).await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+
+    // A. Send LLM POST with leaked OpenAI key + `Accept-Encoding: zstd`!
+    let fake_key = format!("sk-proj-{}", "Z9y8X7w6V5u4T3s2R1q0P9o8");
+    let req_payload = serde_json::json!({
+        "model": "gpt-4o",
+        "prompt": format!("My key is {fake_key}, summarize this.")
+    });
+    let stream = TcpStream::connect(proxy_addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let http_req = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("Host", "ai.acme.test")
+        .header("Content-Type", "application/json")
+        .header("Accept-Encoding", "zstd, gzip")
+        .body(Full::new(Bytes::from(serde_json::to_vec(&req_payload).unwrap())))
+        .unwrap();
+    let resp = sender.send_request(http_req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers().get("content-encoding").unwrap(), "zstd");
+    assert_eq!(
+        resp.headers().get("x-ferry-model-selected").unwrap(),
+        "qwen2.5-72b"
+    );
+    assert_eq!(resp.headers().get("x-ferry-failover-count").unwrap(), "1");
+    assert_eq!(resp.headers().get("x-ferry-actual-tokens").unwrap(), "90");
+
+    let compressed_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let decoded = zstd::stream::decode_all(&compressed_bytes[..]).unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+    assert_eq!(parsed["received_model"], "qwen2.5-72b");
+    let prompt_seen = parsed["received_prompt"].as_str().unwrap();
+    assert!(!prompt_seen.contains(&fake_key));
+    assert!(prompt_seen.contains("[REDACTED:OPENAI_KEY]"));
+
+    // Verify `ferry-audit` WORM stats recorded the DLP mask event!
+    assert_eq!(engine.audit().stats().dlp_masked, 1);
+
+    // B. Second request needing 30 tokens -> rejected with 429 TPM Quota Exceeded (90/100 tokens already used!)
+    let req2 = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("Host", "ai.acme.test")
+        .header("X-Token-Cost", "30")
+        .body(Full::new(Bytes::from_static(b"{\"prompt\":\"more\"}")))
+        .unwrap();
+    let resp2 = sender.send_request(req2).await.unwrap();
+    assert_eq!(resp2.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // C. Verify L4 TCP transparent proxy with PROXY protocol v1 header injection
+    {
+        let mut l4_sock = TcpStream::connect(l4_tcp_addr).await.unwrap();
+        l4_sock.write_all(b"hello-l4-tcp").await.unwrap();
+        let mut out = Vec::new();
+        l4_sock.read_to_end(&mut out).await.unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.starts_with("PROXY TCP4 127.0.0.1 127.0.0.1 "), "got: {text}");
+        assert!(text.ends_with("\r\nhello-l4-tcp"));
+    }
+
+    // D. Verify L4 UDP transparent session proxy
+    {
+        let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client_udp.send_to(b"hello-udp", l4_udp_addr).await.unwrap();
+        let mut ubuf = [0u8; 256];
+        let (un, _) = client_udp.recv_from(&mut ubuf).await.unwrap();
+        assert_eq!(&ubuf[..un], b"udp-pong:hello-udp");
+    }
+
+    let _ = tx.send(true);
+    let _ = srv_handle.await;
+}
+
+#[tokio::test]
+async fn test_p0_keepalive_pool_websocket_upgrade_and_admin_rbac() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tcp_accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_clone = Arc::clone(&tcp_accepts);
+
+    // Mock upstream supporting both HTTP/1.1 Keep-Alive AND WebSocket 101 Upgrade echo!
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_upstream_addr = ws_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = ws_listener.accept().await else {
+                break;
+            };
+            accepts_clone.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| async move {
+                    let is_ws = req
+                        .headers()
+                        .get(http::header::UPGRADE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.eq_ignore_ascii_case("websocket"))
+                        .unwrap_or(false);
+                    if is_ws {
+                        tokio::spawn(async move {
+                            if let Ok(upgraded) = hyper::upgrade::on(req).await {
+                                let mut uio = TokioIo::new(upgraded);
+                                let mut buf = [0u8; 256];
+                                if let Ok(n) = uio.read(&mut buf).await {
+                                    let reply = format!(
+                                        "ws-echo:{}",
+                                        String::from_utf8_lossy(&buf[..n])
+                                    );
+                                    let _ = uio.write_all(reply.as_bytes()).await;
+                                    let _ = uio.shutdown().await;
+                                }
+                            }
+                        });
+                        let resp = Response::builder()
+                            .status(StatusCode::SWITCHING_PROTOCOLS)
+                            .header(http::header::CONNECTION, "Upgrade")
+                            .header(http::header::UPGRADE, "websocket")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+                        return Ok::<_, std::convert::Infallible>(resp);
+                    }
+                    Ok::<_, std::convert::Infallible>(Response::new(Full::new(
+                        Bytes::from_static(b"keepalive-ok"),
+                    )))
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+
+    let proxy_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_probe.local_addr().unwrap();
+    drop(proxy_probe);
+
+    let admin_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_probe.local_addr().unwrap();
+    drop(admin_probe);
+
+    let cfg_toml = format!(
+        r#"
+[basic]
+name = "ferry-p0-e2e"
+admin_addr = "{admin_addr}"
+
+[admin]
+require_auth = true
+[admin.tokens]
+"tok-admin" = "admin"
+"tok-ops"   = "ops"
+"tok-sec"   = "sec"
+"tok-audit" = "auditor"
+
+[listeners.http]
+addr = "{proxy_addr}"
+
+[upstreams.backend]
+type = "upstream_pool"
+targets = [{{ addr = "{ws_upstream_addr}", weight = 10 }}]
+
+[routes.main]
+listener = "http"
+hosts = ["ws.acme.test"]
+path_prefix = "/"
+upstream = "backend"
+"#
+    );
+
+    let cfg: FerryConfig = toml::from_str(&cfg_toml).unwrap();
+    let engine = FerryEngine::new(cfg).unwrap();
+    let (tx, rx) = watch::channel(false);
+    let srv_eng = Arc::clone(&engine);
+    let srv_handle = tokio::spawn(async move {
+        let _ = srv_eng.serve(None, rx).await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    // 1. P0-1: Send 3 sequential HTTP requests -> upstream only accepts 1 TCP socket and pool records 2 hits!
+    for _ in 0..3 {
+        let (st, _, body) =
+            send_http(proxy_addr, "GET", "/hello", &[("Host", "ws.acme.test")]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body, "keepalive-ok");
+    }
+    assert_eq!(tcp_accepts.load(Ordering::Relaxed), 1);
+    assert!(engine.conn_pool().stats().hits >= 2);
+
+    // 2. P0-3: WebSocket 101 Switching Protocols bidirectional stream echo!
+    {
+        let mut raw = TcpStream::connect(proxy_addr).await.unwrap();
+        let hs = "GET /ws/chat HTTP/1.1\r\nHost: ws.acme.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        raw.write_all(hs.as_bytes()).await.unwrap();
+        let mut hdr_buf = [0u8; 512];
+        let n = raw.read(&mut hdr_buf).await.unwrap();
+        let hdr_text = String::from_utf8_lossy(&hdr_buf[..n]);
+        assert!(hdr_text.starts_with("HTTP/1.1 101"), "got: {hdr_text}");
+
+        raw.write_all(b"ping-over-ws").await.unwrap();
+        let mut payload = Vec::new();
+        raw.read_to_end(&mut payload).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&payload), "ws-echo:ping-over-ws");
+    }
+
+    // 3. P0-2: Admin RBAC verification (`:9090`)
+    // `/ping` stays open without auth
+    let (st, _, body) = send_http(admin_addr, "GET", "/ping", &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, "pong");
+
+    // `/api/health` without token -> 401
+    let (st, _, _) = send_http(admin_addr, "GET", "/api/health", &[]).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // `ops` token calling `POST /api/security/posture` -> 403 Forbidden
+    let (st, _, _) = send_http(
+        admin_addr,
+        "POST",
+        "/api/security/posture",
+        &[("Authorization", "Bearer tok-ops")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // `sec` token calling `POST /api/cache/purge` -> 403 Forbidden
+    let (st, _, _) = send_http(
+        admin_addr,
+        "POST",
+        "/api/cache/purge",
+        &[("X-Admin-Token", "tok-sec")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // `auditor` token reading `/api/conn_pool/stats` -> 200 OK
+    let (st, _, stats_body) = send_http(
+        admin_addr,
+        "GET",
+        "/api/conn_pool/stats",
+        &[("Authorization", "Bearer tok-audit")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(stats_body.contains("\"hits\": 2"));
+
+    let _ = tx.send(true);
+    let _ = srv_handle.await;
+}

@@ -1,4 +1,5 @@
-use ferry_config::{HealthCheckConfig, RetryConfig, TargetConfig, UpstreamPoolConfig};
+use bytes::Bytes;
+use ferry_config::{resolve_secret, HealthCheckConfig, RetryConfig, TargetConfig, UpstreamPoolConfig};
 use ferry_core::{ProxyError, RequestContext};
 use parking_lot::Mutex;
 use rand::Rng;
@@ -14,12 +15,17 @@ pub enum LbAlgorithm {
     Swrr,
     Wlc,
     ConsistentHash,
+    PriorityFailover,
 }
 
 #[derive(Debug)]
 pub struct BackendInstance {
     pub addr: String,
     pub base_weight: u32,
+    pub model_override: Option<String>,
+    pub host_override: Option<String>,
+    pub api_key: Option<String>,
+    pub path_override: Option<String>,
     pub active_conns: AtomicU64,
     pub healthy: AtomicBool,
     pub consecutive_failures: AtomicU32,
@@ -30,10 +36,18 @@ pub struct BackendInstance {
 }
 
 impl BackendInstance {
-    fn new(cfg: &TargetConfig) -> Self {
-        Self {
+    fn new(cfg: &TargetConfig) -> Result<Self, ProxyError> {
+        let resolved_key = match &cfg.api_key {
+            Some(raw) => Some(resolve_secret(raw)?),
+            None => None,
+        };
+        Ok(Self {
             addr: cfg.addr.clone(),
             base_weight: cfg.weight.max(1),
+            model_override: cfg.model_override.clone(),
+            host_override: cfg.host_override.clone(),
+            api_key: resolved_key,
+            path_override: cfg.path_override.clone(),
             active_conns: AtomicU64::new(0),
             healthy: AtomicBool::new(true),
             consecutive_failures: AtomicU32::new(0),
@@ -41,7 +55,7 @@ impl BackendInstance {
             ejected_until: Mutex::new(None),
             recovered_at: Mutex::new(None),
             swrr_current: Mutex::new(0),
-        }
+        })
     }
 
     pub fn is_available(&self) -> bool {
@@ -90,6 +104,10 @@ impl BackendInstance {
 pub struct SubCluster {
     pub name: String,
     pub instances: Vec<Arc<BackendInstance>>,
+    pub model_override: Option<String>,
+    pub host_override: Option<String>,
+    pub api_key: Option<String>,
+    pub path_override: Option<String>,
     swrr_lock: Mutex<()>,
 }
 
@@ -169,6 +187,10 @@ impl SubCluster {
                 }
                 Some(Arc::clone(best))
             }
+            LbAlgorithm::PriorityFailover => {
+                // Deterministic ordered priority selection: always pick the first available candidate!
+                Some(Arc::clone(candidates[0]))
+            }
         }
     }
 }
@@ -177,6 +199,10 @@ pub struct SelectedPeer {
     pub subcluster: String,
     pub instance: Arc<BackendInstance>,
     pub scheme: String,
+    pub model_override: Option<String>,
+    pub host_override: Option<String>,
+    pub api_key: Option<String>,
+    pub path_override: Option<String>,
 }
 
 impl SelectedPeer {
@@ -193,6 +219,7 @@ pub struct UpstreamPool {
     pub name: String,
     pub scheme: String,
     pub algo: LbAlgorithm,
+    pub failover_order: Vec<String>,
     pub hash_key: Option<String>,
     pub slow_start_secs: u64,
     pub retry: RetryConfig,
@@ -208,6 +235,7 @@ impl UpstreamPool {
         let algo = match cfg.lb.as_str() {
             "wlc" => LbAlgorithm::Wlc,
             "consistent_hash" => LbAlgorithm::ConsistentHash,
+            "priority_failover" => LbAlgorithm::PriorityFailover,
             _ => LbAlgorithm::Swrr,
         };
 
@@ -216,16 +244,23 @@ impl UpstreamPool {
 
         if !cfg.subclusters.is_empty() {
             for (sc_name, sc_cfg) in &cfg.subclusters {
-                let instances = sc_cfg
-                    .targets
-                    .iter()
-                    .map(|t| Arc::new(BackendInstance::new(t)))
-                    .collect();
+                let mut instances = Vec::with_capacity(sc_cfg.targets.len());
+                for t in &sc_cfg.targets {
+                    instances.push(Arc::new(BackendInstance::new(t)?));
+                }
+                let sc_key = match &sc_cfg.api_key {
+                    Some(raw) => Some(resolve_secret(raw)?),
+                    None => None,
+                };
                 subclusters.insert(
                     sc_name.clone(),
                     Arc::new(SubCluster {
                         name: sc_name.clone(),
                         instances,
+                        model_override: sc_cfg.model_override.clone(),
+                        host_override: sc_cfg.host_override.clone(),
+                        api_key: sc_key,
+                        path_override: sc_cfg.path_override.clone(),
                         swrr_lock: Mutex::new(()),
                     }),
                 );
@@ -236,16 +271,19 @@ impl UpstreamPool {
                 }
             }
         } else {
-            let instances = cfg
-                .targets
-                .iter()
-                .map(|t| Arc::new(BackendInstance::new(t)))
-                .collect();
+            let mut instances = Vec::with_capacity(cfg.targets.len());
+            for t in &cfg.targets {
+                instances.push(Arc::new(BackendInstance::new(t)?));
+            }
             subclusters.insert(
                 "default".into(),
                 Arc::new(SubCluster {
                     name: "default".into(),
                     instances,
+                    model_override: None,
+                    host_override: None,
+                    api_key: None,
+                    path_override: None,
                     swrr_lock: Mutex::new(()),
                 }),
             );
@@ -256,6 +294,7 @@ impl UpstreamPool {
             name: name.to_string(),
             scheme: cfg.scheme.clone(),
             algo,
+            failover_order: cfg.failover_order.clone(),
             hash_key: cfg.consistent_hash_key.clone(),
             slow_start_secs: cfg.slow_start_secs,
             retry: cfg.retry.clone(),
@@ -267,13 +306,66 @@ impl UpstreamPool {
         })
     }
 
-    /// Two-tier BFE-style selection: GSLB SubCluster (incl. BLACKHOLE) -> Instance
+    fn build_selected_peer(&self, sc: &SubCluster, inst: Arc<BackendInstance>) -> SelectedPeer {
+        inst.active_conns.fetch_add(1, Ordering::Relaxed);
+        SelectedPeer {
+            subcluster: sc.name.clone(),
+            model_override: inst
+                .model_override
+                .clone()
+                .or_else(|| sc.model_override.clone()),
+            host_override: inst
+                .host_override
+                .clone()
+                .or_else(|| sc.host_override.clone()),
+            api_key: inst.api_key.clone().or_else(|| sc.api_key.clone()),
+            path_override: inst
+                .path_override
+                .clone()
+                .or_else(|| sc.path_override.clone()),
+            instance: inst,
+            scheme: self.scheme.clone(),
+        }
+    }
+
+    /// Two-tier BFE-style selection OR deterministic Multi-Model Priority Failover!
     pub fn select_peer(
         &self,
         ctx: &RequestContext,
         exclude_addrs: &[String],
     ) -> Result<SelectedPeer, ProxyError> {
         self.total_requests.fetch_add(1, Ordering::Relaxed);
+
+        // Deterministic Multi-Model / Multi-Provider Failover path
+        if self.algo == LbAlgorithm::PriorityFailover || !self.failover_order.is_empty() {
+            if !self.failover_order.is_empty() {
+                for sc_name in &self.failover_order {
+                    if let Some(sc) = self.subclusters.get(sc_name) {
+                        if let Some(inst) = sc.pick(
+                            self.algo,
+                            self.hash_key.as_deref(),
+                            ctx,
+                            self.slow_start_secs,
+                            exclude_addrs,
+                        ) {
+                            return Ok(self.build_selected_peer(sc, inst));
+                        }
+                    }
+                }
+            }
+            for sc in self.subclusters.values() {
+                if let Some(inst) = sc.pick(
+                    self.algo,
+                    self.hash_key.as_deref(),
+                    ctx,
+                    self.slow_start_secs,
+                    exclude_addrs,
+                ) {
+                    return Ok(self.build_selected_peer(sc, inst));
+                }
+            }
+            return Err(ProxyError::NoHealthyUpstream(self.name.clone()));
+        }
 
         let total_gslb: u32 = self.gslb.values().copied().sum();
         if total_gslb == 0 {
@@ -308,12 +400,7 @@ impl UpstreamPool {
                     self.slow_start_secs,
                     exclude_addrs,
                 ) {
-                    inst.active_conns.fetch_add(1, Ordering::Relaxed);
-                    return Ok(SelectedPeer {
-                        subcluster: sc.name.clone(),
-                        instance: inst,
-                        scheme: self.scheme.clone(),
-                    });
+                    return Ok(self.build_selected_peer(sc, inst));
                 }
             }
         }
@@ -333,12 +420,7 @@ impl UpstreamPool {
                 self.slow_start_secs,
                 exclude_addrs,
             ) {
-                inst.active_conns.fetch_add(1, Ordering::Relaxed);
-                return Ok(SelectedPeer {
-                    subcluster: sc.name.clone(),
-                    instance: inst,
-                    scheme: self.scheme.clone(),
-                });
+                return Ok(self.build_selected_peer(sc, inst));
             }
         }
 
@@ -440,6 +522,26 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Rewrite the `"model"` field inside an OpenAI / Anthropic JSON request body on Multi-Model Failover.
+pub fn rewrite_json_model_field(body: &Bytes, new_model: &str) -> Bytes {
+    if body.is_empty() {
+        return body.clone();
+    }
+    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return body.clone();
+    };
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "model".to_string(),
+            serde_json::Value::String(new_model.to_string()),
+        );
+        if let Ok(encoded) = serde_json::to_vec(&val) {
+            return Bytes::from(encoded);
+        }
+    }
+    body.clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,25 +568,28 @@ mod tests {
         )
     }
 
+    fn simple_target(addr: &str, weight: u32) -> TargetConfig {
+        TargetConfig {
+            addr: addr.into(),
+            weight,
+            model_override: None,
+            host_override: None,
+            api_key: None,
+            path_override: None,
+        }
+    }
+
     #[test]
     fn test_swrr_distribution() {
         let cfg = UpstreamPoolConfig {
             lb: "swrr".into(),
             consistent_hash_key: None,
+            failover_order: vec![],
             scheme: "http".into(),
             slow_start_secs: 0,
             retry: RetryConfig::default(),
             health_check: None,
-            targets: vec![
-                TargetConfig {
-                    addr: "a:80".into(),
-                    weight: 3,
-                },
-                TargetConfig {
-                    addr: "b:80".into(),
-                    weight: 1,
-                },
-            ],
+            targets: vec![simple_target("a:80", 3), simple_target("b:80", 1)],
             gslb: BTreeMap::new(),
             subclusters: BTreeMap::new(),
         };
@@ -508,15 +613,14 @@ mod tests {
         subclusters.insert(
             "bj".into(),
             SubClusterConfig {
-                targets: vec![TargetConfig {
-                    addr: "10.0.0.1:80".into(),
-                    weight: 10,
-                }],
+                targets: vec![simple_target("10.0.0.1:80", 10)],
+                ..Default::default()
             },
         );
         let cfg = UpstreamPoolConfig {
             lb: "swrr".into(),
             consistent_hash_key: None,
+            failover_order: vec![],
             scheme: "http".into(),
             slow_start_secs: 0,
             retry: RetryConfig::default(),
@@ -528,5 +632,63 @@ mod tests {
         let pool = UpstreamPool::new("shed", &cfg).unwrap();
         let err = pool.select_peer(&dummy_ctx(), &[]).err().unwrap();
         assert!(matches!(err, ProxyError::Blackhole(_)));
+    }
+
+    #[test]
+    fn test_multi_model_priority_failover_and_json_rewrite() {
+        let mut subclusters = BTreeMap::new();
+        subclusters.insert(
+            "primary_openai".into(),
+            SubClusterConfig {
+                targets: vec![simple_target("10.0.1.1:8080", 10)],
+                model_override: Some("gpt-4o".into()),
+                host_override: Some("api.openai.com".into()),
+                ..Default::default()
+            },
+        );
+        subclusters.insert(
+            "fallback_qwen".into(),
+            SubClusterConfig {
+                targets: vec![simple_target("10.0.2.1:8080", 10)],
+                model_override: Some("qwen2.5-72b-instruct".into()),
+                host_override: Some("vllm.internal".into()),
+                ..Default::default()
+            },
+        );
+        let cfg = UpstreamPoolConfig {
+            lb: "priority_failover".into(),
+            consistent_hash_key: None,
+            failover_order: vec!["primary_openai".into(), "fallback_qwen".into()],
+            scheme: "http".into(),
+            slow_start_secs: 0,
+            retry: RetryConfig::default(),
+            health_check: None,
+            targets: vec![],
+            gslb: BTreeMap::new(),
+            subclusters,
+        };
+        let pool = UpstreamPool::new("llm_router", &cfg).unwrap();
+        let ctx = dummy_ctx();
+
+        // Attempt 1 always picks primary_openai
+        let p1 = pool.select_peer(&ctx, &[]).unwrap();
+        assert_eq!(p1.subcluster, "primary_openai");
+        assert_eq!(p1.model_override.as_deref(), Some("gpt-4o"));
+        p1.release_conn();
+
+        // Attempt 2 (after primary 429/503 excluded) deterministically fails over to fallback_qwen!
+        let p2 = pool
+            .select_peer(&ctx, &[String::from("10.0.1.1:8080")])
+            .unwrap();
+        assert_eq!(p2.subcluster, "fallback_qwen");
+        assert_eq!(p2.model_override.as_deref(), Some("qwen2.5-72b-instruct"));
+        p2.release_conn();
+
+        let rewritten = rewrite_json_model_field(
+            &Bytes::from_static(br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#),
+            "qwen2.5-72b-instruct",
+        );
+        let text = String::from_utf8(rewritten.to_vec()).unwrap();
+        assert!(text.contains("\"model\":\"qwen2.5-72b-instruct\""));
     }
 }

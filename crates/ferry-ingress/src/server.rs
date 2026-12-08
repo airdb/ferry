@@ -12,15 +12,15 @@ use ferry_mirror::MirrorStatsHub;
 use ferry_trace::{
     convert_trace_steps, format_proxy_status_scoped, format_server_timing, redact_header_map,
     DomainTraceDetail, FlightRecorder, MatchStepRecord, ProxyStatusMode, RequestTimeline,
-    RequestTrace, StageOutcome, TraceContext, UpstreamAttemptRecord, XRayVerifier,
-    DEFAULT_MAX_HOPS,
+    RequestTrace, StageOutcome, TraceContext, UpstreamAttemptRecord,
 };
-use ferry_transport::{parse_proxy_protocol_v1, resolve_client_ip};
-use ferry_upstream::{Upstream, UpstreamPool};
+use ferry_transport::{parse_proxy_protocol_v1, resolve_client_ip, HttpKeepAlivePool};
+use ferry_upstream::{rewrite_json_model_field, Upstream, UpstreamPool};
 use http::{header, HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Uri, Version};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
+use hyper::client::conn::http1::SendRequest;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
@@ -40,7 +40,7 @@ pub struct IngressServer {
     metrics: Arc<MetricsStore>,
     recorder: Arc<FlightRecorder>,
     mirror_hub: Arc<MirrorStatsHub>,
-    xray_verifier: XRayVerifier,
+    conn_pool: Arc<HttpKeepAlivePool>,
     hc_handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -87,13 +87,31 @@ impl IngressServer {
         recorder: Arc<FlightRecorder>,
         mirror_hub: Arc<MirrorStatsHub>,
     ) -> Arc<Self> {
+        Self::with_full_runtime(
+            snapshot,
+            audit,
+            metrics,
+            recorder,
+            mirror_hub,
+            Arc::new(HttpKeepAlivePool::default()),
+        )
+    }
+
+    pub fn with_full_runtime(
+        snapshot: Arc<ArcSwap<CompiledIngressSnapshot>>,
+        audit: Arc<ArcSwap<AuditEngine>>,
+        metrics: Arc<MetricsStore>,
+        recorder: Arc<FlightRecorder>,
+        mirror_hub: Arc<MirrorStatsHub>,
+        conn_pool: Arc<HttpKeepAlivePool>,
+    ) -> Arc<Self> {
         let srv = Arc::new(Self {
             snapshot,
             audit,
             metrics,
             recorder,
             mirror_hub,
-            xray_verifier: XRayVerifier::default(),
+            conn_pool,
             hc_handles: Mutex::new(Vec::new()),
         });
         srv.restart_health_checkers();
@@ -262,7 +280,7 @@ impl IngressServer {
         let trace_ctx = TraceContext::from_headers_verified(
             &ctx.request_headers,
             Some(ctx.client.real_ip),
-            Some(&self.xray_verifier),
+            Some(&snap.xray_verifier),
         );
 
         // Populate Geo & trusted identity headers
@@ -313,7 +331,7 @@ impl IngressServer {
         };
 
         // Multi-hop loop check (`X-Ferry-Via` / `X-Ferry-Hop`)
-        if let Some(loop_err) = trace_ctx.check_loop(&node_id, DEFAULT_MAX_HOPS) {
+        if let Some(loop_err) = trace_ctx.check_loop(&node_id, snap.max_hops) {
             ctx.audit_verdict = "BLOCK_PROXY_LOOP".into();
             ctx.response_status = Some(StatusCode::LOOP_DETECTED);
             let mut resp = simple_to_hyper(SimpleResponse::new(
@@ -610,6 +628,8 @@ impl IngressServer {
                         let _ = rp.on_response_filter(&mut ctx).await;
                     }
                 }
+                self.run_response_body_plugins(&route, &mut ctx, &mut sresp.body)
+                    .await;
                 sresp.headers = ctx.response_headers.clone();
                 ctx.bytes_out = sresp.body.len() as u64;
                 tstate.timeline.end_stage(
@@ -634,6 +654,8 @@ impl IngressServer {
                         let _ = rp.on_response_filter(&mut ctx).await;
                     }
                 }
+                self.run_response_body_plugins(&route, &mut ctx, &mut sresp.body)
+                    .await;
                 sresp.headers = ctx.response_headers.clone();
                 ctx.bytes_out = sresp.body.len() as u64;
                 tstate.timeline.end_stage(
@@ -649,7 +671,23 @@ impl IngressServer {
                 resp
             }
             Upstream::Pool(pool) => {
-                let req_body_bytes = match req.into_body().collect().await {
+                // Check for HTTP/1.1 Upgrade (e.g. WebSocket `Upgrade: websocket`) before consuming `req`!
+                if is_upgrade_request(&ctx.request_headers) {
+                    return Ok(self
+                        .handle_websocket_upgrade(
+                            req,
+                            &route,
+                            pool,
+                            ctx,
+                            tstate,
+                            &snap.timeouts,
+                            &trace_ctx,
+                            &node_id,
+                        )
+                        .await);
+                }
+
+                let mut req_body_bytes = match req.into_body().collect().await {
                     Ok(c) => c.to_bytes(),
                     Err(e) => {
                         let err = ProxyError::BadRequest(format!("read request body failed: {e}"));
@@ -658,15 +696,76 @@ impl IngressServer {
                 };
                 ctx.bytes_in = req_body_bytes.len() as u64;
 
-                // Ferry Audit Hook: Ingress traffic entering Upstream::Pool is audited immediately
+                // Hook 5b: on_request_body_chunk (e.g. Prompt DLP masking/blocking & LLM TPM/RPM quota reservation!)
+                for plugin in &route.plugins {
+                    if !plugin.matches(&ctx) {
+                        continue;
+                    }
+                    let pbt0 = tstate.timeline.begin();
+                    let stage_name = format!("plugin_body:{}", plugin.name());
+                    match plugin
+                        .on_request_body_chunk(&mut ctx, &mut req_body_bytes, true)
+                        .await
+                    {
+                        Ok(PluginAction::Continue) => {
+                            if matches!(plugin.category(), "dlp" | "llm_quota" | "waf") {
+                                tstate.timeline.end_stage(
+                                    stage_name,
+                                    pbt0,
+                                    StageOutcome::Ok,
+                                    None,
+                                );
+                            }
+                        }
+                        Ok(PluginAction::ShortCircuit(mut sresp)) => {
+                            ctx.short_circuit_plugin = Some(plugin.name().to_string());
+                            ctx.response_status = Some(sresp.status);
+                            ctx.bytes_out = sresp.body.len() as u64;
+                            let sc = sresp.status.as_u16();
+                            let rcode =
+                                classify_ingress_plugin_code(plugin.category(), sc, &ctx.audit_verdict);
+                            tstate.timeline.end_stage(
+                                stage_name,
+                                pbt0,
+                                StageOutcome::ShortCircuit,
+                                Some(format!("status={sc} code={rcode}")),
+                            );
+                            sresp.headers.remove(header::TRANSFER_ENCODING);
+                            let mut resp = simple_to_hyper(sresp);
+                            self.finalize_and_record(
+                                &ctx,
+                                &mut tstate,
+                                sc,
+                                rcode,
+                                Some(&ctx.audit_verdict),
+                                resp.headers_mut(),
+                            );
+                            self.finish_logging(&route, &ctx, Some(rcode)).await;
+                            return Ok(resp);
+                        }
+                        Err(err) => {
+                            tstate.timeline.end_stage(
+                                stage_name,
+                                pbt0,
+                                StageOutcome::Error,
+                                Some(err.to_string()),
+                            );
+                            return Ok(self.handle_error(&route, &mut ctx, &mut tstate, err).await);
+                        }
+                    }
+                }
+
+                // Ferry Audit Hook: Ingress traffic entering Upstream::Pool is audited (+ `[audit.dlp]` inspected/masked!)
                 let at0 = tstate.timeline.begin();
                 let audit_engine = self.audit.load_full();
                 if let AuditDecision::Block(sresp) = audit_engine
-                    .audit_ingress_upstream(&ctx, &route.upstream_name, Some(&req_body_bytes))
+                    .audit_ingress_upstream_payload(&mut ctx, &route.upstream_name, &mut req_body_bytes)
                     .await
                 {
                     let sc = sresp.status.as_u16();
-                    let rcode = if sc == 503 {
+                    let rcode = if ctx.audit_verdict.starts_with("DLP_BLOCK") {
+                        "ING_DLP_BLOCK"
+                    } else if sc == 503 {
                         "ING_AUDIT_ICAP_FAIL_CLOSED"
                     } else {
                         "ING_AUDIT_ICAP_BLOCK"
@@ -677,7 +776,9 @@ impl IngressServer {
                         StageOutcome::ShortCircuit,
                         Some(rcode.into()),
                     );
-                    ctx.audit_verdict = "AUDIT_BLOCK".into();
+                    if !ctx.audit_verdict.starts_with("DLP_BLOCK") {
+                        ctx.audit_verdict = "AUDIT_BLOCK".into();
+                    }
                     ctx.response_status = Some(sresp.status);
                     ctx.bytes_out = sresp.body.len() as u64;
                     let mut resp = simple_to_hyper(sresp);
@@ -686,7 +787,7 @@ impl IngressServer {
                         &mut tstate,
                         sc,
                         rcode,
-                        Some("blocked by ferry-audit"),
+                        Some(&ctx.audit_verdict),
                         resp.headers_mut(),
                     );
                     self.finish_logging(&route, &ctx, Some(rcode)).await;
@@ -724,6 +825,7 @@ impl IngressServer {
                     let att_t0 = tstate.timeline.begin();
                     match forward_once(
                         pool,
+                        &self.conn_pool,
                         &ctx,
                         req_body_bytes.clone(),
                         &snap.timeouts,
@@ -733,7 +835,15 @@ impl IngressServer {
                     )
                     .await
                     {
-                        Ok((mut resp, peer_addr, subcluster, ttfb_ms)) => {
+                        Ok((
+                            mut resp,
+                            sender,
+                            peer_addr,
+                            subcluster,
+                            selected_model,
+                            ttfb_ms,
+                            reused,
+                        )) => {
                             let status_u16 = resp.status().as_u16();
                             let att_dur = att_t0.elapsed().as_secs_f64() * 1000.0;
                             if pool.should_retry_status(status_u16)
@@ -762,13 +872,15 @@ impl IngressServer {
                                 target: peer_addr.clone(),
                                 subcluster: Some(subcluster.clone()),
                                 duration_ms: (att_dur * 1000.0).round() / 1000.0,
-                                outcome: format!("http_{status_u16}"),
+                                outcome: format!("http_{status_u16} (reused={reused})"),
                             });
                             tstate.timeline.end_stage(
                                 "upstream_ttfb",
                                 att_t0,
                                 StageOutcome::Ok,
-                                Some(format!("{peer_addr} ({subcluster}) -> {status_u16}")),
+                                Some(format!(
+                                    "{peer_addr} ({subcluster}) reused={reused} -> {status_u16}"
+                                )),
                             );
 
                             // Capture any downstream hop Proxy-Status / Server-Timing before overriding!
@@ -783,11 +895,29 @@ impl IngressServer {
                                 .and_then(|v| v.to_str().ok())
                                 .map(ToOwned::to_owned);
 
+                            let peer_key_for_pool = peer_addr.clone();
                             ctx.upstream_addr = Some(peer_addr);
                             ctx.upstream_subcluster = Some(subcluster);
                             ctx.upstream_ttfb_ms = Some(ttfb_ms);
                             ctx.response_status = Some(resp.status());
                             ctx.response_headers = resp.headers().clone();
+
+                            if let Some(m) = &selected_model {
+                                if let Ok(v) = HeaderValue::from_str(m) {
+                                    ctx.response_headers.insert(
+                                        HeaderName::from_static("x-ferry-model-selected"),
+                                        v,
+                                    );
+                                }
+                            }
+                            if ctx.retries > 0 {
+                                if let Ok(v) = HeaderValue::from_str(&ctx.retries.to_string()) {
+                                    ctx.response_headers.insert(
+                                        HeaderName::from_static("x-ferry-failover-count"),
+                                        v,
+                                    );
+                                }
+                            }
 
                             for rp in &route.plugins {
                                 if rp.matches(&ctx) {
@@ -811,8 +941,8 @@ impl IngressServer {
                                 }
                                 BufferingMode::Buffered => {
                                     let xfer_t0 = tstate.timeline.begin();
-                                    let (parts, body) = resp.into_parts();
-                                    let bytes = match body.collect().await {
+                                    let (mut parts, body) = resp.into_parts();
+                                    let mut bytes = match body.collect().await {
                                         Ok(c) => c.to_bytes(),
                                         Err(e) => {
                                             let err = ProxyError::UpstreamProtocol {
@@ -827,17 +957,14 @@ impl IngressServer {
                                                 .await);
                                         }
                                     };
-                                    ctx.bytes_out = bytes.len() as u64;
+                                    // Recycle warm Keep-Alive connection back to per-host LIFO pool!
+                                    self.conn_pool
+                                        .put_back(peer_key_for_pool, sender, &parts.headers);
                                     if let Some(mh) = mirror_handle.take() {
                                         mh.notify_primary(status_u16, ctx.elapsed_ms(), &bytes);
                                     }
-                                    tstate.timeline.end_stage(
-                                        "response_transfer",
-                                        xfer_t0,
-                                        StageOutcome::Ok,
-                                        Some(format!("bytes={}", ctx.bytes_out)),
-                                    );
 
+                                    // Store uncompressed representation in TieredCache BEFORE per-client Accept-Encoding compression!
                                     if let (Some(ckey), Some((ccfg, cache_store))) =
                                         (&cache_key_opt, &route.cache)
                                     {
@@ -859,6 +986,21 @@ impl IngressServer {
                                             );
                                         }
                                     }
+
+                                    // Run response-body plugins (1st: LLM usage token reconciliation; 2nd: Gzip/Zstd/Brotli compression!)
+                                    ctx.response_headers = parts.headers.clone();
+                                    self.run_response_body_plugins(&route, &mut ctx, &mut bytes)
+                                        .await;
+                                    parts.headers = ctx.response_headers.clone();
+                                    ctx.bytes_out = bytes.len() as u64;
+
+                                    tstate.timeline.end_stage(
+                                        "response_transfer",
+                                        xfer_t0,
+                                        StageOutcome::Ok,
+                                        Some(format!("bytes={}", ctx.bytes_out)),
+                                    );
+
                                     let mut rebuilt = Response::from_parts(parts, full_body(bytes));
                                     rebuilt.headers_mut().remove(header::TRANSFER_ENCODING);
                                     if cache_key_opt.is_some() {
@@ -964,6 +1106,8 @@ impl IngressServer {
                 let _ = rp.on_response_filter(ctx).await;
             }
         }
+        self.run_response_body_plugins(route, ctx, &mut sresp.body)
+            .await;
         sresp.headers = ctx.response_headers.clone();
         ctx.bytes_out = sresp.body.len() as u64;
         let sc = sresp.status.as_u16();
@@ -971,6 +1115,26 @@ impl IngressServer {
         self.finalize_and_record(ctx, tstate, sc, "OK", None, resp.headers_mut());
         self.finish_logging(route, ctx, None).await;
         resp
+    }
+
+    async fn run_response_body_plugins(
+        &self,
+        route: &CompiledRoute,
+        ctx: &mut RequestContext,
+        body: &mut Bytes,
+    ) {
+        // Phase 1: run inspection/accounting hooks (e.g. `llm_quota` JSON usage reconciliation) BEFORE compression!
+        for rp in &route.plugins {
+            if rp.matches(ctx) && rp.category() != "compress" {
+                let _ = rp.on_response_body_chunk(ctx, body, true).await;
+            }
+        }
+        // Phase 2: run encoding hooks (`compress`: zstd / br / gzip)
+        for rp in &route.plugins {
+            if rp.matches(ctx) && rp.category() == "compress" {
+                let _ = rp.on_response_body_chunk(ctx, body, true).await;
+            }
+        }
     }
 
     async fn handle_error(
@@ -1079,6 +1243,7 @@ impl IngressServer {
         detail: Option<&str>,
         resp_headers: &HeaderMap,
     ) {
+        self.recorder.observe_outcome("ingress", reason_code);
         let total_ms = tstate.timeline.total_ms();
         let has_retry_or_fb = ctx.retries > 0 || tstate.fallback_used;
         let triggers = self.recorder.should_record(
@@ -1165,6 +1330,334 @@ impl IngressServer {
             }
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_websocket_upgrade(
+        self: &Arc<Self>,
+        req: Request<Incoming>,
+        route: &Arc<CompiledRoute>,
+        pool: &Arc<UpstreamPool>,
+        mut ctx: RequestContext,
+        mut tstate: IngressTraceState,
+        timeouts: &ferry_config::TimeoutConfig,
+        trace_ctx: &TraceContext,
+        node_id: &str,
+    ) -> Response<ProxyBody> {
+        // 1. Run Compliance Audit Hook before dialing upstream WebSocket
+        let at0 = tstate.timeline.begin();
+        let audit_engine = self.audit.load_full();
+        if let AuditDecision::Block(sresp) = audit_engine
+            .audit_ingress_upstream(&ctx, &route.upstream_name, None)
+            .await
+        {
+            let sc = sresp.status.as_u16();
+            let rcode = if sc == 503 {
+                "ING_AUDIT_ICAP_FAIL_CLOSED"
+            } else {
+                "ING_AUDIT_ICAP_BLOCK"
+            };
+            tstate.timeline.end_stage(
+                "audit_upstream",
+                at0,
+                StageOutcome::ShortCircuit,
+                Some(rcode.into()),
+            );
+            ctx.audit_verdict = "AUDIT_BLOCK".into();
+            ctx.response_status = Some(sresp.status);
+            ctx.bytes_out = sresp.body.len() as u64;
+            let mut resp = simple_to_hyper(sresp);
+            self.finalize_and_record(
+                &ctx,
+                &mut tstate,
+                sc,
+                rcode,
+                Some("blocked by ferry-audit"),
+                resp.headers_mut(),
+            );
+            self.finish_logging(route, &ctx, Some(rcode)).await;
+            return resp;
+        }
+        tstate.timeline.end_stage(
+            "audit_upstream",
+            at0,
+            StageOutcome::Ok,
+            Some("ALLOW_UPGRADE".into()),
+        );
+
+        // 2. Select backend instance & dial dedicated upgradeable TCP connection
+        let att_t0 = tstate.timeline.begin();
+        let peer = match pool.select_peer(&ctx, &[]) {
+            Ok(p) => p,
+            Err(err) => {
+                if matches!(err, ProxyError::Blackhole(_)) {
+                    self.metrics.inc_blackholed();
+                    ctx.audit_verdict = "SHED_BLACKHOLE".into();
+                }
+                tstate.timeline.end_stage(
+                    "upstream_pick",
+                    att_t0,
+                    StageOutcome::Error,
+                    Some(err.to_string()),
+                );
+                return self.handle_error(route, &mut ctx, &mut tstate, err).await;
+            }
+        };
+        let target_addr = peer.addr().to_string();
+        let subcluster = peer.subcluster.clone();
+
+        let connect_dur = Duration::from_secs(timeouts.upstream_connect_secs.max(1));
+        let stream = match tokio::time::timeout(connect_dur, TcpStream::connect(&target_addr)).await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                pool.record_peer_failure(&peer);
+                peer.release_conn();
+                let err = ProxyError::UpstreamConnect {
+                    target: target_addr,
+                    detail: e.to_string(),
+                };
+                tstate.timeline.end_stage(
+                    "upstream_connect",
+                    att_t0,
+                    StageOutcome::Error,
+                    Some(err.to_string()),
+                );
+                return self.handle_error(route, &mut ctx, &mut tstate, err).await;
+            }
+            Err(_) => {
+                pool.record_peer_failure(&peer);
+                peer.release_conn();
+                let err = ProxyError::UpstreamTimeout {
+                    target: target_addr,
+                    detail: "websocket connect timeout".into(),
+                };
+                tstate.timeline.end_stage(
+                    "upstream_connect",
+                    att_t0,
+                    StageOutcome::Error,
+                    Some(err.to_string()),
+                );
+                return self.handle_error(route, &mut ctx, &mut tstate, err).await;
+            }
+        };
+
+        let mut sender = match self
+            .conn_pool
+            .handshake_stream(stream, &target_addr, true)
+            .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                pool.record_peer_failure(&peer);
+                peer.release_conn();
+                tstate.timeline.end_stage(
+                    "upstream_connect",
+                    att_t0,
+                    StageOutcome::Error,
+                    Some(err.to_string()),
+                );
+                return self.handle_error(route, &mut ctx, &mut tstate, err).await;
+            }
+        };
+
+        // 3. Build upstream Upgrade request preserving `Connection: Upgrade` and `Upgrade` headers
+        let uri_str = ctx.full_uri_path();
+        let uri: Uri = uri_str.parse().unwrap_or_else(|_| Uri::from_static("/"));
+        let mut req_builder = Request::builder().method(ctx.method.as_str()).uri(uri);
+        for (k, v) in &ctx.request_headers {
+            let lower = k.as_str().to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "keep-alive"
+                    | "proxy-authenticate"
+                    | "proxy-authorization"
+                    | "te"
+                    | "trailers"
+                    | "transfer-encoding"
+                    | "x-request-id"
+                    | "traceparent"
+                    | "x-ferry-hop"
+                    | "x-ferry-via"
+            ) {
+                continue;
+            }
+            req_builder = req_builder.header(k, v);
+        }
+        req_builder = req_builder
+            .header(HeaderName::from_static("x-request-id"), &ctx.request_id)
+            .header(
+                HeaderName::from_static("traceparent"),
+                trace_ctx.format_traceparent(),
+            )
+            .header(
+                HeaderName::from_static("x-ferry-hop"),
+                trace_ctx.hop.to_string(),
+            )
+            .header(
+                HeaderName::from_static("x-ferry-via"),
+                trace_ctx.next_via(node_id),
+            )
+            .header(
+                HeaderName::from_static("x-real-ip"),
+                ctx.client.real_ip.to_string(),
+            )
+            .header(HeaderName::from_static("x-forwarded-proto"), &ctx.scheme);
+
+        let out_req = match req_builder.body(Full::new(Bytes::new())) {
+            Ok(r) => r,
+            Err(e) => {
+                peer.release_conn();
+                return self
+                    .handle_error(route, &mut ctx, &mut tstate, ProxyError::Internal(e.to_string()))
+                    .await;
+            }
+        };
+
+        let ttfb_dur = Duration::from_secs(timeouts.upstream_first_byte_secs.max(1));
+        let up_resp = match tokio::time::timeout(ttfb_dur, sender.send_request(out_req)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                pool.record_peer_failure(&peer);
+                peer.release_conn();
+                let err = ProxyError::UpstreamProtocol {
+                    target: target_addr,
+                    detail: e.to_string(),
+                };
+                return self.handle_error(route, &mut ctx, &mut tstate, err).await;
+            }
+            Err(_) => {
+                pool.record_peer_failure(&peer);
+                peer.release_conn();
+                let err = ProxyError::UpstreamTimeout {
+                    target: target_addr,
+                    detail: "websocket upgrade handshake timeout".into(),
+                };
+                return self.handle_error(route, &mut ctx, &mut tstate, err).await;
+            }
+        };
+
+        peer.instance.record_success();
+        let ttfb_ms = att_t0.elapsed().as_millis() as u64;
+        ctx.upstream_addr = Some(target_addr.clone());
+        ctx.upstream_subcluster = Some(subcluster.clone());
+        ctx.upstream_ttfb_ms = Some(ttfb_ms);
+        ctx.response_status = Some(up_resp.status());
+        ctx.response_headers = up_resp.headers().clone();
+
+        for rp in &route.plugins {
+            if rp.matches(&ctx) {
+                let _ = rp.on_response_filter(&mut ctx).await;
+            }
+        }
+
+        // 4. If upstream did NOT accept 101 Switching Protocols, return its plain HTTP response normally
+        if up_resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+            peer.release_conn();
+            let sc = up_resp.status().as_u16();
+            tstate.timeline.end_stage(
+                "websocket_handshake",
+                att_t0,
+                StageOutcome::ShortCircuit,
+                Some(format!("rejected_http_{sc}")),
+            );
+            let (mut parts, body) = up_resp.into_parts();
+            parts.headers = ctx.response_headers.clone();
+            let bytes = body
+                .collect()
+                .await
+                .map(|c| c.to_bytes())
+                .unwrap_or_default();
+            ctx.bytes_out = bytes.len() as u64;
+            let mut rebuilt = Response::from_parts(parts, full_body(bytes));
+            self.finalize_and_record(&ctx, &mut tstate, sc, "OK", None, rebuilt.headers_mut());
+            self.finish_logging(route, &ctx, None).await;
+            return rebuilt;
+        }
+
+        // 5. Upstream accepted `101 Switching Protocols`! Bridge client <-> upstream upgrades bidirectionally!
+        tstate.timeline.end_stage(
+            "websocket_handshake",
+            att_t0,
+            StageOutcome::Ok,
+            Some(format!("{target_addr} ({subcluster}) -> 101")),
+        );
+
+        let mut client_resp = Response::builder()
+            .status(StatusCode::SWITCHING_PROTOCOLS)
+            .body(full_body(Bytes::new()))
+            .unwrap();
+        *client_resp.headers_mut() = ctx.response_headers.clone();
+        if let Ok(v) = HeaderValue::from_str(&ctx.request_id) {
+            client_resp
+                .headers_mut()
+                .insert(HeaderName::from_static("x-request-id"), v);
+        }
+        if tstate.trace_ctx.xray {
+            let ps = format_proxy_status_scoped(
+                ProxyStatusMode::Verbose,
+                &tstate.node_id,
+                &ctx.request_id,
+                "OK",
+                101,
+                Some(&target_addr),
+                None,
+                None,
+            );
+            if let Ok(v) = HeaderValue::from_str(&ps) {
+                client_resp
+                    .headers_mut()
+                    .insert(HeaderName::from_static("proxy-status"), v);
+            }
+            let st = format_server_timing(
+                &tstate.node_id,
+                tstate.timeline.stages(),
+                tstate.timeline.total_ms(),
+                None,
+            );
+            if let Ok(v) = HeaderValue::from_str(&st) {
+                client_resp
+                    .headers_mut()
+                    .insert(HeaderName::from_static("server-timing"), v);
+            }
+        }
+        let captured_headers = client_resp.headers().clone();
+
+        let srv_c = Arc::clone(self);
+        let route_c = Arc::clone(route);
+        tokio::spawn(async move {
+            let ws_t0 = tstate.timeline.begin();
+            let upg_res = tokio::join!(hyper::upgrade::on(req), hyper::upgrade::on(up_resp));
+            match upg_res {
+                (Ok(client_upgraded), Ok(upstream_upgraded)) => {
+                    let mut c_io = TokioIo::new(client_upgraded);
+                    let mut u_io = TokioIo::new(upstream_upgraded);
+                    let close_note =
+                        match tokio::io::copy_bidirectional(&mut c_io, &mut u_io).await {
+                            Ok((from_client, from_upstream)) => {
+                                ctx.bytes_in = from_client;
+                                ctx.bytes_out = from_upstream;
+                                format!("tx={from_client}B rx={from_upstream}B eof")
+                            }
+                            Err(e) => format!("io_error:{}", e.kind()),
+                        };
+                    tstate.timeline.end_stage(
+                        "websocket_tunnel",
+                        ws_t0,
+                        StageOutcome::Ok,
+                        Some(close_note),
+                    );
+                    srv_c.record_trace_snapshot(&ctx, &tstate, 101, "OK", None, &captured_headers);
+                    srv_c.finish_logging(&route_c, &ctx, None).await;
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    tracing::debug!(error = %e, "websocket upgrade stream bridge failed");
+                }
+            }
+            peer.release_conn();
+        });
+
+        client_resp
+    }
 }
 
 fn classify_ingress_plugin_code(category: &str, status: u16, verdict: &str) -> &'static str {
@@ -1172,6 +1665,14 @@ fn classify_ingress_plugin_code(category: &str, status: u16, verdict: &str) -> &
         "ip_acl" => "ING_IP_ACL_DENY",
         "auth" => "ING_AUTH_FAILED",
         "rate_limit" => "ING_RATE_LIMITED",
+        "dlp" => "ING_DLP_BLOCK",
+        "llm_quota" => {
+            if verdict.contains("RPM") {
+                "ING_LLM_RPM_LIMITED"
+            } else {
+                "ING_LLM_TPM_LIMITED"
+            }
+        }
         "waf" => {
             if verdict.contains("CHALLENGE") || status == 429 {
                 "ING_WAF_CHALLENGE"
@@ -1200,21 +1701,167 @@ fn classify_proxy_error(err: &ProxyError) -> &'static str {
     }
 }
 
+fn is_upgrade_request(headers: &HeaderMap) -> bool {
+    let has_upgrade_hdr = headers
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if !has_upgrade_hdr {
+        return false;
+    }
+    headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|s| {
+            s.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn forward_once(
     pool: &UpstreamPool,
+    conn_pool: &HttpKeepAlivePool,
     ctx: &RequestContext,
     body: Bytes,
     timeouts: &ferry_config::TimeoutConfig,
     exclude: &[String],
     trace_ctx: &TraceContext,
     node_id: &str,
-) -> Result<(Response<Incoming>, String, String, u64), (ProxyError, Option<String>)> {
+) -> Result<
+    (
+        Response<Incoming>,
+        SendRequest<Full<Bytes>>,
+        String,
+        String,
+        Option<String>,
+        u64,
+        bool,
+    ),
+    (ProxyError, Option<String>),
+> {
     let peer = pool.select_peer(ctx, exclude).map_err(|e| (e, None))?;
     let target_addr = peer.addr().to_string();
     let subcluster = peer.subcluster.clone();
+    let selected_model = peer.model_override.clone();
+    let host_override = peer.host_override.clone();
+    let api_key_override = peer.api_key.clone();
+    let path_override = peer.path_override.clone();
 
-    let connect_dur = Duration::from_secs(timeouts.upstream_connect_secs.max(1));
+    let effective_body = match &selected_model {
+        Some(m) => rewrite_json_model_field(&body, m),
+        None => body,
+    };
+
+    let build_upstream_req = |body_clone: Bytes| -> Result<Request<Full<Bytes>>, ProxyError> {
+        let uri_str = match &path_override {
+            Some(po) => match &ctx.query {
+                Some(q) if !q.is_empty() => format!("{po}?{q}"),
+                _ => po.clone(),
+            },
+            None => ctx.full_uri_path(),
+        };
+        let uri: Uri = uri_str.parse().unwrap_or_else(|_| Uri::from_static("/"));
+
+        let mut req_builder = Request::builder().method(ctx.method.as_str()).uri(uri);
+        for (k, v) in &ctx.request_headers {
+            let lower = k.as_str().to_ascii_lowercase();
+            if is_hop_by_hop(&lower)
+                || matches!(
+                    lower.as_str(),
+                    "content-length" | "x-request-id" | "traceparent" | "x-ferry-hop" | "x-ferry-via"
+                )
+                || (host_override.is_some() && lower == "host")
+                || (api_key_override.is_some() && lower == "authorization")
+            {
+                continue;
+            }
+            req_builder = req_builder.header(k, v);
+        }
+        if let Some(ho) = &host_override {
+            req_builder = req_builder.header(header::HOST, ho.as_str());
+        }
+        if let Some(ak) = &api_key_override {
+            req_builder = req_builder.header(header::AUTHORIZATION, format!("Bearer {ak}"));
+        }
+
+        req_builder = req_builder
+            .header(HeaderName::from_static("x-request-id"), &ctx.request_id)
+            .header(
+                HeaderName::from_static("traceparent"),
+                trace_ctx.format_traceparent(),
+            )
+            .header(
+                HeaderName::from_static("x-ferry-hop"),
+                trace_ctx.hop.to_string(),
+            )
+            .header(
+                HeaderName::from_static("x-ferry-via"),
+                trace_ctx.next_via(node_id),
+            )
+            .header(
+                HeaderName::from_static("x-real-ip"),
+                ctx.client.real_ip.to_string(),
+            )
+            .header(HeaderName::from_static("x-forwarded-proto"), &ctx.scheme);
+
+        let xff_val = match ctx.header_str("x-forwarded-for") {
+            Some(existing) if !existing.is_empty() => format!("{existing}, {}", ctx.client.real_ip),
+            _ => ctx.client.real_ip.to_string(),
+        };
+        req_builder = req_builder.header(HeaderName::from_static("x-forwarded-for"), xff_val);
+
+        req_builder
+            .body(Full::new(body_clone))
+            .map_err(|e| ProxyError::Internal(e.to_string()))
+    };
+
     let t0 = Instant::now();
+    let ttfb_dur = Duration::from_secs(timeouts.upstream_first_byte_secs.max(1));
+
+    // Fast path: try reusing an idle Keep-Alive connection from LIFO pool
+    if let Some(mut pooled_sender) = conn_pool.checkout(&target_addr) {
+        let out_req = build_upstream_req(effective_body.clone()).map_err(|e| {
+            peer.release_conn();
+            (e, Some(target_addr.clone()))
+        })?;
+        match tokio::time::timeout(ttfb_dur, pooled_sender.send_request(out_req)).await {
+            Ok(Ok(resp)) => {
+                peer.instance.record_success();
+                peer.release_conn();
+                let ttfb_ms = t0.elapsed().as_millis() as u64;
+                return Ok((
+                    resp,
+                    pooled_sender,
+                    target_addr,
+                    subcluster,
+                    selected_model,
+                    ttfb_ms,
+                    true,
+                ));
+            }
+            Ok(Err(_)) => {
+                // Idle connection was concurrently closed by upstream FIN; fall through to dial a fresh socket transparently!
+            }
+            Err(_) => {
+                pool.record_peer_failure(&peer);
+                peer.release_conn();
+                return Err((
+                    ProxyError::UpstreamTimeout {
+                        target: target_addr.clone(),
+                        detail: "first byte timeout".into(),
+                    },
+                    Some(target_addr),
+                ));
+            }
+        }
+    }
+
+    // Slow path: dial a fresh TCP socket (with TCP_NODELAY)
+    conn_pool.record_miss();
+    let connect_dur = Duration::from_secs(timeouts.upstream_connect_secs.max(1));
     let stream = match tokio::time::timeout(connect_dur, TcpStream::connect(&target_addr)).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
@@ -1241,74 +1888,23 @@ async fn forward_once(
         }
     };
 
-    let io = TokioIo::new(stream);
-    let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
-        Ok(pair) => pair,
-        Err(e) => {
+    let mut sender = match conn_pool
+        .handshake_stream(stream, &target_addr, false)
+        .await
+    {
+        Ok(s) => s,
+        Err(err) => {
             pool.record_peer_failure(&peer);
             peer.release_conn();
-            return Err((
-                ProxyError::UpstreamProtocol {
-                    target: target_addr.clone(),
-                    detail: e.to_string(),
-                },
-                Some(target_addr),
-            ));
+            return Err((err, Some(target_addr)));
         }
     };
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
 
-    let uri_str = ctx.full_uri_path();
-    let uri: Uri = uri_str.parse().unwrap_or_else(|_| Uri::from_static("/"));
-
-    let mut req_builder = Request::builder().method(ctx.method.as_str()).uri(uri);
-    for (k, v) in &ctx.request_headers {
-        let lower = k.as_str().to_ascii_lowercase();
-        if is_hop_by_hop(&lower)
-            || matches!(
-                lower.as_str(),
-                "x-request-id" | "traceparent" | "x-ferry-hop" | "x-ferry-via"
-            )
-        {
-            continue;
-        }
-        req_builder = req_builder.header(k, v);
-    }
-
-    req_builder = req_builder
-        .header(HeaderName::from_static("x-request-id"), &ctx.request_id)
-        .header(
-            HeaderName::from_static("traceparent"),
-            trace_ctx.format_traceparent(),
-        )
-        .header(
-            HeaderName::from_static("x-ferry-hop"),
-            trace_ctx.hop.to_string(),
-        )
-        .header(
-            HeaderName::from_static("x-ferry-via"),
-            trace_ctx.next_via(node_id),
-        )
-        .header(
-            HeaderName::from_static("x-real-ip"),
-            ctx.client.real_ip.to_string(),
-        )
-        .header(HeaderName::from_static("x-forwarded-proto"), &ctx.scheme);
-
-    let xff_val = match ctx.header_str("x-forwarded-for") {
-        Some(existing) if !existing.is_empty() => format!("{existing}, {}", ctx.client.real_ip),
-        _ => ctx.client.real_ip.to_string(),
-    };
-    req_builder = req_builder.header(HeaderName::from_static("x-forwarded-for"), xff_val);
-
-    let out_req = req_builder.body(Full::new(body)).map_err(|e| {
+    let out_req = build_upstream_req(effective_body).map_err(|e| {
         peer.release_conn();
-        (ProxyError::Internal(e.to_string()), Some(target_addr.clone()))
+        (e, Some(target_addr.clone()))
     })?;
 
-    let ttfb_dur = Duration::from_secs(timeouts.upstream_first_byte_secs.max(1));
     let resp = match tokio::time::timeout(ttfb_dur, sender.send_request(out_req)).await {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
@@ -1338,7 +1934,15 @@ async fn forward_once(
     peer.instance.record_success();
     peer.release_conn();
     let ttfb_ms = t0.elapsed().as_millis() as u64;
-    Ok((resp, target_addr, subcluster, ttfb_ms))
+    Ok((
+        resp,
+        sender,
+        target_addr,
+        subcluster,
+        selected_model,
+        ttfb_ms,
+        false,
+    ))
 }
 
 fn is_hop_by_hop(name: &str) -> bool {
@@ -1367,4 +1971,31 @@ fn simple_to_hyper(sresp: SimpleResponse) -> Response<ProxyBody> {
     builder
         .body(full_body(sresp.body))
         .unwrap_or_else(|_| Response::new(full_body(Bytes::new())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_upgrade_request_websocket_detection() {
+        let mut h = HeaderMap::new();
+        assert!(!is_upgrade_request(&h));
+
+        // Upgrade header without Connection: Upgrade is invalid per RFC 9110
+        h.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        assert!(!is_upgrade_request(&h));
+
+        // Multi-token Connection header containing Upgrade (case-insensitive)
+        h.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("keep-alive, Upgrade"),
+        );
+        assert!(is_upgrade_request(&h));
+
+        // Non-upgrade Connection header
+        let mut normal = HeaderMap::new();
+        normal.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+        assert!(!is_upgrade_request(&normal));
+    }
 }

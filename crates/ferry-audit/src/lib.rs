@@ -7,10 +7,12 @@
 //!   per-country request & byte statistics plus tamper-evident departure logs.
 
 pub mod chain;
+pub mod dlp;
 pub mod engine;
 pub mod icap;
 
 pub use chain::{AuditRecord, AuditSink};
+pub use dlp::{DlpFinding, DlpMode, DlpScanOutcome, DlpScanner, DlpSpec};
 pub use engine::{
     AuditDecision, AuditEngine, AuditSpec, AuditStats, DimensionStat, FailMode,
 };

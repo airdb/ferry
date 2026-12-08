@@ -1,11 +1,14 @@
 use chrono::{DateTime, Utc};
+use dashmap::DashMap;
 use ferry_core::{GeoInfo, TrafficDirection};
 use ferry_router::TraceStep;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::sync::broadcast;
 
 pub const DEFAULT_FLIGHT_RECORDER_MAX_ENTRIES: usize = 500;
 pub const DEFAULT_SLOW_THRESHOLD_MS: f64 = 500.0;
@@ -197,11 +200,94 @@ struct RecorderInner {
     by_trace_id: HashMap<String, Vec<Arc<RequestTrace>>>,
 }
 
-/// Bounded in-memory Flight Recorder storing recent anomalies, blocks, slow requests, and X-Ray traces.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReasonCountRow {
+    pub direction: String,
+    pub reason_code: String,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TapFilter {
+    pub direction: Option<String>,
+    pub host: Option<String>,
+    pub path_prefix: Option<String>,
+    pub status_min: Option<u16>,
+    pub reason: Option<String>,
+    pub client_ip: Option<String>,
+}
+
+impl TapFilter {
+    pub fn matches(&self, t: &RequestTrace) -> bool {
+        if let Some(d) = self.direction.as_deref().filter(|s| !s.is_empty()) {
+            if !t.direction.as_str().eq_ignore_ascii_case(d) {
+                return false;
+            }
+        }
+        if let Some(h) = self.host.as_deref().filter(|s| !s.is_empty()) {
+            if !t
+                .host
+                .to_ascii_lowercase()
+                .contains(&h.to_ascii_lowercase())
+            {
+                return false;
+            }
+        }
+        if let Some(p) = self.path_prefix.as_deref().filter(|s| !s.is_empty()) {
+            if !t.path.starts_with(p) {
+                return false;
+            }
+        }
+        if let Some(smin) = self.status_min {
+            if t.status < smin {
+                return false;
+            }
+        }
+        if let Some(rc) = self.reason.as_deref().filter(|s| !s.is_empty()) {
+            if !t
+                .reason_code
+                .to_ascii_lowercase()
+                .contains(&rc.to_ascii_lowercase())
+            {
+                return false;
+            }
+        }
+        if let Some(cip) = self.client_ip.as_deref().filter(|s| !s.is_empty()) {
+            if t.client_ip != cip {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// RAII Live Tap subscription handle: automatically decrements active tap counter when dropped.
+pub struct TapSubscription {
+    rx: broadcast::Receiver<Arc<RequestTrace>>,
+    active_counter: Arc<AtomicUsize>,
+}
+
+impl TapSubscription {
+    pub async fn recv(&mut self) -> Result<Arc<RequestTrace>, broadcast::error::RecvError> {
+        self.rx.recv().await
+    }
+}
+
+impl Drop for TapSubscription {
+    fn drop(&mut self) {
+        self.active_counter.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Bounded in-memory Flight Recorder storing recent anomalies, blocks, slow requests, X-Ray traces,
+/// plus zero-overhead ephemeral Live Tap streaming and standardized per-reason counters.
 pub struct FlightRecorder {
-    max_entries: usize,
-    slow_threshold_ms: f64,
+    max_entries: AtomicUsize,
+    slow_threshold_ms_bits: AtomicU64,
     inner: RwLock<RecorderInner>,
+    tap_tx: broadcast::Sender<Arc<RequestTrace>>,
+    active_taps: Arc<AtomicUsize>,
+    reason_counts: DashMap<(String, String), AtomicU64>,
 }
 
 impl Default for FlightRecorder {
@@ -213,15 +299,50 @@ impl Default for FlightRecorder {
 impl FlightRecorder {
     pub fn new(max_entries: usize, slow_threshold_ms: f64) -> Self {
         let cap = max_entries.max(16);
+        let (tap_tx, _) = broadcast::channel(256);
         Self {
-            max_entries: cap,
-            slow_threshold_ms,
+            max_entries: AtomicUsize::new(cap),
+            slow_threshold_ms_bits: AtomicU64::new(slow_threshold_ms.to_bits()),
             inner: RwLock::new(RecorderInner {
                 ring: VecDeque::with_capacity(cap),
                 by_request_id: HashMap::new(),
                 by_trace_id: HashMap::new(),
             }),
+            tap_tx,
+            active_taps: Arc::new(AtomicUsize::new(0)),
+            reason_counts: DashMap::new(),
         }
+    }
+
+    pub fn update_limits(&self, max_entries: usize, slow_threshold_ms: f64) {
+        self.max_entries
+            .store(max_entries.max(16), Ordering::Relaxed);
+        self.slow_threshold_ms_bits
+            .store(slow_threshold_ms.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn observe_outcome(&self, direction: &str, reason_code: &str) {
+        let key = (direction.to_string(), reason_code.to_string());
+        if let Some(existing) = self.reason_counts.get(&key) {
+            existing.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.reason_counts
+            .entry(key)
+            .or_insert_with(|| AtomicU64::new(0))
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn subscribe_tap(&self) -> TapSubscription {
+        self.active_taps.fetch_add(1, Ordering::Relaxed);
+        TapSubscription {
+            rx: self.tap_tx.subscribe(),
+            active_counter: Arc::clone(&self.active_taps),
+        }
+    }
+
+    pub fn active_tap_count(&self) -> usize {
+        self.active_taps.load(Ordering::Relaxed)
     }
 
     pub fn should_record(
@@ -233,6 +354,7 @@ impl FlightRecorder {
         has_retries_or_fallback: bool,
     ) -> Vec<String> {
         let mut triggers = Vec::new();
+        let slow_ms = f64::from_bits(self.slow_threshold_ms_bits.load(Ordering::Relaxed));
         if xray {
             triggers.push("xray_trace".into());
         }
@@ -242,22 +364,38 @@ impl FlightRecorder {
         if reason_code != "OK" && !triggers.iter().any(|t| t.starts_with("status_")) {
             triggers.push(format!("reason:{reason_code}"));
         }
-        if total_ms >= self.slow_threshold_ms {
-            triggers.push(format!("slow>={}ms", self.slow_threshold_ms as u64));
+        if total_ms >= slow_ms {
+            triggers.push(format!("slow>={}ms", slow_ms as u64));
         }
         if has_retries_or_fallback {
             triggers.push("retry_or_fallback".into());
+        }
+        if triggers.is_empty() && self.active_taps.load(Ordering::Relaxed) > 0 {
+            triggers.push("live_tap".into());
         }
         triggers
     }
 
     pub fn record(&self, trace: RequestTrace) {
+        let tap_only =
+            trace.trigger_reasons.len() == 1 && trace.trigger_reasons[0] == "live_tap";
         let arc = Arc::new(trace);
+        if self.active_taps.load(Ordering::Relaxed) > 0 {
+            let _ = self.tap_tx.send(Arc::clone(&arc));
+        }
+        // Ephemeral 2xx tap-only events do NOT evict persistent anomaly/X-Ray traces in the ring buffer!
+        if tap_only {
+            return;
+        }
+
+        let max_cap = self.max_entries.load(Ordering::Relaxed);
         let mut guard = self.inner.write();
-        if guard.ring.len() >= self.max_entries {
+        while guard.ring.len() >= max_cap {
             if let Some(evicted) = guard.ring.pop_front() {
                 remove_arc_entry(&mut guard.by_request_id, &evicted.request_id, &evicted);
                 remove_arc_entry(&mut guard.by_trace_id, &evicted.trace_id, &evicted);
+            } else {
+                break;
             }
         }
         guard
@@ -358,6 +496,44 @@ impl FlightRecorder {
         guard.by_trace_id.clear();
         count
     }
+
+    pub fn reason_summary(&self) -> Vec<ReasonCountRow> {
+        let mut rows: Vec<ReasonCountRow> = self
+            .reason_counts
+            .iter()
+            .map(|r| ReasonCountRow {
+                direction: r.key().0.clone(),
+                reason_code: r.key().1.clone(),
+                count: r.value().load(Ordering::Relaxed),
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.direction.cmp(&b.direction))
+                .then_with(|| a.reason_code.cmp(&b.reason_code))
+        });
+        rows
+    }
+
+    pub fn render_prometheus(&self) -> String {
+        let mut out = String::with_capacity(512);
+        out.push_str("# HELP ferry_trace_tap_subscribers Active real-time Live Tap subscribers\n");
+        out.push_str("# TYPE ferry_trace_tap_subscribers gauge\n");
+        out.push_str(&format!(
+            "ferry_trace_tap_subscribers {}\n",
+            self.active_tap_count()
+        ));
+        out.push_str("# HELP ferry_trace_reason_total Requests observed by direction and standardized ING_*/EGR_* reason code\n");
+        out.push_str("# TYPE ferry_trace_reason_total counter\n");
+        for row in self.reason_summary() {
+            out.push_str(&format!(
+                "ferry_trace_reason_total{{direction=\"{}\",code=\"{}\"}} {}\n",
+                row.direction, row.reason_code, row.count
+            ));
+        }
+        out
+    }
 }
 
 fn remove_arc_entry(
@@ -445,5 +621,86 @@ mod tests {
         assert_eq!(pair.len(), 2);
         assert_eq!(pair[0].hop, 1);
         assert_eq!(pair[1].hop, 2);
+    }
+
+    #[tokio::test]
+    async fn test_live_tap_raii_and_reason_summary_without_ring_pollution() {
+        let rec = FlightRecorder::new(16, 500.0);
+        rec.observe_outcome("ingress", "ING_DLP_BLOCK");
+        rec.observe_outcome("ingress", "ING_DLP_BLOCK");
+        rec.observe_outcome("egress", "EGR_SSRF_PRIVATE_IP");
+        let summary = rec.reason_summary();
+        assert_eq!(summary[0].reason_code, "ING_DLP_BLOCK");
+        assert_eq!(summary[0].count, 2);
+
+        // Zero overhead when no tap subscriber is active
+        assert_eq!(rec.active_tap_count(), 0);
+        assert!(rec.should_record(200, 5.0, "OK", false, false).is_empty());
+
+        {
+            let mut sub = rec.subscribe_tap();
+            assert_eq!(rec.active_tap_count(), 1);
+            let triggers = rec.should_record(200, 5.0, "OK", false, false);
+            assert_eq!(triggers, vec!["live_tap".to_string()]);
+
+            rec.record(RequestTrace {
+                node_id: "node-tap".into(),
+                request_id: "req-tap-1".into(),
+                trace_id: "trace-tap-1".into(),
+                span_id: "span-tap-1".into(),
+                parent_span_id: None,
+                hop: 1,
+                via: vec![],
+                timestamp: Utc::now(),
+                direction: TrafficDirection::Ingress,
+                listener: "http".into(),
+                client_ip: "127.0.0.1".into(),
+                ip_source: "direct".into(),
+                geo: GeoInfo::default(),
+                auth_user: None,
+                auth_groups: vec![],
+                method: "POST".into(),
+                scheme: "http".into(),
+                host: "ai.acme.test".into(),
+                path: "/v1/chat/completions".into(),
+                status: 200,
+                total_ms: 5.0,
+                bytes_in: 64,
+                bytes_out: 128,
+                reason_code: "OK".into(),
+                reason_detail: None,
+                tags: vec![],
+                trigger_reasons: triggers,
+                stages: vec![],
+                match_trace: vec![],
+                domain_detail: DomainTraceDetail::Ingress {
+                    tenant: "default".into(),
+                    route: Some("llm".into()),
+                    upstream: Some("pool".into()),
+                    subcluster: None,
+                    buffering: "buffered".into(),
+                    cache_status: "BYPASS".into(),
+                    audit_verdict: "ALLOW".into(),
+                    attempts: vec![],
+                    mirrored_to: None,
+                    fallback_used: false,
+                },
+                redacted_req_headers: BTreeMap::new(),
+                redacted_resp_headers: BTreeMap::new(),
+            });
+
+            let tapped = sub.recv().await.unwrap();
+            assert_eq!(tapped.request_id, "req-tap-1");
+            let filter = TapFilter {
+                host: Some("ai.acme".into()),
+                ..Default::default()
+            };
+            assert!(filter.matches(&tapped));
+            // Persistent anomaly ring buffer remains untouched (0 entries)!
+            assert_eq!(rec.len(), 0);
+        }
+
+        // Dropping `sub` decrements active tap count back to 0 automatically!
+        assert_eq!(rec.active_tap_count(), 0);
     }
 }

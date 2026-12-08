@@ -17,6 +17,7 @@ ferry-mirror.workspace = true
 ferry-plugin.workspace = true
 ferry-router.workspace = true
 ferry-trace.workspace = true
+ferry-transport.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true

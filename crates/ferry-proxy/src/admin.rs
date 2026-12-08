@@ -1,18 +1,45 @@
 use crate::engine::FerryEngine;
+use crate::rbac::AuthVerdict;
 use bytes::Bytes;
 use ferry_core::SecurityPosture;
 use ferry_egress::{EgressEscaper, EgressSimulateRequest};
 use ferry_ingress::{SimulateRequest, Upstream};
-use ferry_trace::RequestTrace;
+use ferry_trace::{RequestTrace, TapFilter};
 use http::{header, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use hyper::body::{Body, Frame, Incoming};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::sync::mpsc;
 
-type BoxBody = Full<Bytes>;
+type BoxBody = http_body_util::combinators::BoxBody<Bytes, std::convert::Infallible>;
+
+struct ChannelBody {
+    rx: mpsc::Receiver<Bytes>,
+}
+
+impl Body for ChannelBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        self.rx
+            .poll_recv(cx)
+            .map(|opt| opt.map(|b| Ok(Frame::data(b))))
+    }
+}
+
+fn full_box(bytes: impl Into<Bytes>) -> BoxBody {
+    Full::new(bytes.into()).boxed()
+}
 
 #[derive(Serialize)]
 struct IngressListenerSummary {
@@ -117,8 +144,51 @@ pub async fn handle_admin_request(
     let query_str = req.uri().query().unwrap_or("").to_string();
     let method = req.method().clone();
 
+    // Enforce Admin Control Plane Authentication & 4-Role RBAC (`admin` | `ops` | `sec` | `auditor`)
+    let rbac = engine.admin_rbac();
+    let principal = match rbac.verify(&method, &path, req.headers()) {
+        AuthVerdict::Allow(p) => p,
+        AuthVerdict::Unauthorized(msg) => {
+            let mut resp = json_response(
+                StatusCode::UNAUTHORIZED,
+                &serde_json::json!({
+                    "error": "unauthorized",
+                    "detail": msg,
+                }),
+            );
+            resp.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Basic realm=\"Ferry Admin Control Plane\""),
+            );
+            return resp;
+        }
+        AuthVerdict::Forbidden {
+            principal,
+            required_hint,
+        } => {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                &serde_json::json!({
+                    "error": "forbidden",
+                    "subject": principal.subject,
+                    "role": principal.role.as_str(),
+                    "detail": format!(
+                        "role '{}' is not permitted to invoke {} {} ({})",
+                        principal.role.as_str(),
+                        method,
+                        path,
+                        required_hint
+                    ),
+                }),
+            );
+        }
+    };
+
     if let Some(trace_id) = path.strip_prefix("/api/traces/") {
-        if method == Method::GET && !trace_id.is_empty() {
+        if method == Method::GET
+            && !trace_id.is_empty()
+            && !matches!(trace_id, "tap" | "summary")
+        {
             let spans = engine.recorder().get_by_id(trace_id);
             if spans.is_empty() {
                 return json_response(
@@ -146,7 +216,7 @@ pub async fn handle_admin_request(
             html_response(DASHBOARD_HTML)
         }
         (Method::GET, "/favicon.svg") | (Method::GET, "/favicon.ico") => {
-            let mut resp = Response::new(Full::new(Bytes::from_static(FAVICON_SVG.as_bytes())));
+            let mut resp = Response::new(full_box(Bytes::from_static(FAVICON_SVG.as_bytes())));
             *resp.status_mut() = StatusCode::OK;
             resp.headers_mut().insert(
                 header::CONTENT_TYPE,
@@ -159,7 +229,7 @@ pub async fn handle_admin_request(
             resp
         }
         (Method::GET, "/ping") => {
-            let mut resp = Response::new(Full::new(Bytes::from_static(b"pong")));
+            let mut resp = Response::new(full_box(Bytes::from_static(b"pong")));
             *resp.status_mut() = StatusCode::OK;
             resp.headers_mut().insert(
                 header::CONTENT_TYPE,
@@ -167,9 +237,19 @@ pub async fn handle_admin_request(
             );
             resp
         }
+        (Method::GET, "/api/whoami") | (Method::GET, "/api/auth/whoami") => json_response(
+            StatusCode::OK,
+            &serde_json::json!({
+                "require_auth": rbac.require_auth(),
+                "authenticated": principal.authenticated,
+                "subject": principal.subject,
+                "role": principal.role.as_str(),
+            }),
+        ),
         (Method::GET, "/api/health") => {
             let snap = engine.snapshot();
             let posture = engine.posture().get();
+            let pool_stats = engine.conn_pool().stats();
             json_response(
                 StatusCode::OK,
                 &serde_json::json!({
@@ -183,8 +263,18 @@ pub async fn handle_admin_request(
                     "egress_listeners": snap.config.egress.listeners.len(),
                     "egress_policies": snap.config.egress.policies.len(),
                     "egress_escapers": snap.config.egress.escapers.len(),
+                    "l4_streams": snap.config.streams.len(),
+                    "conn_pool": pool_stats,
                 }),
             )
+        }
+        (Method::GET, "/api/streams") => {
+            let list = engine.l4_streams().summaries();
+            json_response(StatusCode::OK, &list)
+        }
+        (Method::GET, "/api/conn_pool/stats") => {
+            let st = engine.conn_pool().stats();
+            json_response(StatusCode::OK, &st)
         }
         (Method::GET, "/api/security/posture") => {
             let p = engine.posture().get();
@@ -216,6 +306,8 @@ pub async fn handle_admin_request(
                     Some(next) => {
                         let prev = engine.posture().set(next);
                         tracing::warn!(
+                            actor = %principal.subject,
+                            role = principal.role.as_str(),
                             previous = prev.as_str(),
                             current = next.as_str(),
                             "security posture switched via admin API"
@@ -223,6 +315,8 @@ pub async fn handle_admin_request(
                         json_response(
                             StatusCode::OK,
                             &serde_json::json!({
+                                "actor": principal.subject,
+                                "role": principal.role.as_str(),
                                 "previous": prev.as_str(),
                                 "posture": next.as_str(),
                                 "level": next.as_u8(),
@@ -251,6 +345,9 @@ pub async fn handle_admin_request(
             let mut prom = engine.metrics().render_prometheus();
             prom.push_str(&engine.audit().render_prometheus());
             prom.push_str(&engine.mirror_hub().render_prometheus());
+            prom.push_str(&engine.conn_pool().render_prometheus());
+            prom.push_str(&engine.recorder().render_prometheus());
+            prom.push_str(&engine.l4_streams().render_prometheus());
             let posture = engine.posture().get();
             prom.push_str("# HELP ferry_security_posture Active security posture (0=normal, 1=alert, 2=wartime, 3=lockdown)\n");
             prom.push_str("# TYPE ferry_security_posture gauge\n");
@@ -261,11 +358,99 @@ pub async fn handle_admin_request(
                 "ferry_flight_recorder_entries {}\n",
                 engine.recorder().len()
             ));
-            let mut resp = Response::new(Full::new(Bytes::from(prom)));
+            let mut resp = Response::new(full_box(prom));
             *resp.status_mut() = StatusCode::OK;
             resp.headers_mut().insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+            );
+            resp
+        }
+        (Method::GET, "/api/traces/summary") => {
+            let reasons = engine.recorder().reason_summary();
+            json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "buffered_entries": engine.recorder().len(),
+                    "active_tap_subscribers": engine.recorder().active_tap_count(),
+                    "reasons": reasons,
+                }),
+            )
+        }
+        (Method::GET, "/api/traces/tap") => {
+            let qp = parse_query_params(&query_str);
+            let ttl_secs = qp
+                .get("ttl_secs")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(30)
+                .clamp(1, 300);
+            let max_events = qp
+                .get("max_events")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(50)
+                .clamp(1, 1000);
+            let filter = TapFilter {
+                direction: qp.get("direction").cloned(),
+                host: qp.get("host").cloned(),
+                path_prefix: qp.get("path_prefix").cloned(),
+                status_min: qp.get("status_min").and_then(|s| s.parse::<u16>().ok()),
+                reason: qp.get("reason").cloned(),
+                client_ip: qp.get("client_ip").cloned(),
+            };
+
+            let mut sub = engine.recorder().subscribe_tap();
+            let (tx, rx) = mpsc::channel::<Bytes>(64);
+            tokio::spawn(async move {
+                let banner = format!(
+                    "{{\"event\":\"tap_started\",\"ttl_secs\":{ttl_secs},\"max_events\":{max_events}}}\n"
+                );
+                if tx.send(Bytes::from(banner)).await.is_err() {
+                    return;
+                }
+                let deadline = tokio::time::sleep(Duration::from_secs(ttl_secs));
+                tokio::pin!(deadline);
+                let mut sent = 0usize;
+                loop {
+                    tokio::select! {
+                        _ = &mut deadline => {
+                            let _ = tx.send(Bytes::from_static(b"{\"event\":\"tap_expired\"}\n")).await;
+                            break;
+                        }
+                        item = sub.recv() => {
+                            match item {
+                                Ok(trace) => {
+                                    if !filter.matches(&trace) {
+                                        continue;
+                                    }
+                                    if let Ok(mut line) = serde_json::to_vec(&*trace) {
+                                        line.push(b'\n');
+                                        if tx.send(Bytes::from(line)).await.is_err() {
+                                            break;
+                                        }
+                                        sent += 1;
+                                        if sent >= max_events {
+                                            let _ = tx.send(Bytes::from_static(b"{\"event\":\"tap_limit_reached\"}\n")).await;
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+            });
+
+            let mut resp = Response::new(ChannelBody { rx }.boxed());
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/x-ndjson; charset=utf-8"),
+            );
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-cache, no-store"),
             );
             resp
         }
@@ -621,7 +806,7 @@ fn collect_egress_overview(engine: &FerryEngine) -> EgressOverview {
 
 fn json_response(status: StatusCode, val: &impl Serialize) -> Response<BoxBody> {
     let body = serde_json::to_vec_pretty(val).unwrap_or_else(|_| b"{}".to_vec());
-    let mut resp = Response::new(Full::new(Bytes::from(body)));
+    let mut resp = Response::new(full_box(body));
     *resp.status_mut() = status;
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -644,7 +829,7 @@ fn parse_query_params(q: &str) -> BTreeMap<String, String> {
 }
 
 fn html_response(html: &'static str) -> Response<BoxBody> {
-    let mut resp = Response::new(Full::new(Bytes::from_static(html.as_bytes())));
+    let mut resp = Response::new(full_box(Bytes::from_static(html.as_bytes())));
     *resp.status_mut() = StatusCode::OK;
     resp.headers_mut().insert(
         header::CONTENT_TYPE,

@@ -21,9 +21,9 @@ pub fn resolve_secret(raw: &str) -> Result<String, ProxyError> {
 }
 
 pub fn validate_config(cfg: &FerryConfig) -> Result<(), ProxyError> {
-    if cfg.listeners.is_empty() && cfg.egress.listeners.is_empty() {
+    if cfg.listeners.is_empty() && cfg.egress.listeners.is_empty() && cfg.streams.is_empty() {
         return Err(ProxyError::Config(
-            "at least one ingress listener ([listeners.*] / [ingress.listeners.*]) or egress listener ([egress.listeners.*]) must be defined".into(),
+            "at least one ingress listener ([listeners.*]), egress listener ([egress.listeners.*]), or L4 stream ([streams.*]) must be defined".into(),
         ));
     }
 
@@ -33,10 +33,91 @@ pub fn validate_config(cfg: &FerryConfig) -> Result<(), ProxyError> {
         })?;
     }
 
+    if cfg.admin.require_auth && cfg.admin.tokens.is_empty() && cfg.admin.users.is_empty() {
+        return Err(ProxyError::Config(
+            "admin.require_auth is true, but neither [admin.tokens] nor [admin.users] has any credentials configured".into(),
+        ));
+    }
+    for role in cfg.admin.tokens.values() {
+        validate_admin_role(role)?;
+    }
+    for (uname, ucfg) in &cfg.admin.users {
+        if uname.trim().is_empty() || ucfg.password.trim().is_empty() {
+            return Err(ProxyError::Config(format!(
+                "admin.users '{uname}' must have non-empty username and password"
+            )));
+        }
+        validate_admin_role(&ucfg.role)?;
+    }
+
     for entry in &cfg.geo.cidrs {
         parse_cidr_or_ip(&entry.cidr).map_err(|e| {
             ProxyError::Config(format!("geo.cidrs invalid cidr '{}': {e}", entry.cidr))
         })?;
+    }
+
+    // Validate [trace]
+    for cidr in &cfg.trace.trusted_cidrs {
+        parse_cidr_or_ip(cidr).map_err(|e| {
+            ProxyError::Config(format!("trace.trusted_cidrs invalid cidr '{cidr}': {e}"))
+        })?;
+    }
+    if cfg.trace.max_hops == 0 {
+        return Err(ProxyError::Config("trace.max_hops must be >= 1".into()));
+    }
+
+    // Validate [audit.dlp]
+    validate_dlp_params(
+        "audit.dlp",
+        &cfg.audit.dlp.mode,
+        &cfg.audit.dlp.detectors,
+        &cfg.audit.dlp.custom_patterns,
+    )?;
+
+    // Validate [streams.*] L4 TCP/UDP proxies
+    for (sname, st) in &cfg.streams {
+        if !matches!(st.protocol.to_ascii_lowercase().as_str(), "tcp" | "udp") {
+            return Err(ProxyError::Config(format!(
+                "stream '{sname}' unsupported protocol '{}'; expected 'tcp' | 'udp'",
+                st.protocol
+            )));
+        }
+        st.listen.parse::<SocketAddr>().map_err(|e| {
+            ProxyError::Config(format!(
+                "stream '{sname}' invalid listen addr '{}': {e}",
+                st.listen
+            ))
+        })?;
+        if st.proxy_protocol_v1 && st.protocol.eq_ignore_ascii_case("udp") {
+            return Err(ProxyError::Config(format!(
+                "stream '{sname}' proxy_protocol_v1 is only supported for TCP streams"
+            )));
+        }
+        if st.upstream.is_none() && st.targets.is_empty() {
+            return Err(ProxyError::Config(format!(
+                "stream '{sname}' must specify either 'upstream' or 'targets'"
+            )));
+        }
+        if let Some(up_name) = &st.upstream {
+            match cfg.upstreams.get(up_name) {
+                Some(UpstreamConfig::UpstreamPool(_)) => {}
+                Some(_) => {
+                    return Err(ProxyError::Config(format!(
+                        "stream '{sname}' upstream '{up_name}' must be of type 'upstream_pool'"
+                    )));
+                }
+                None => {
+                    return Err(ProxyError::Config(format!(
+                        "stream '{sname}' references unknown upstream '{up_name}'"
+                    )));
+                }
+            }
+        }
+        for c in st.allow_cidrs.iter().chain(st.deny_cidrs.iter()) {
+            parse_cidr_or_ip(c).map_err(|e| {
+                ProxyError::Config(format!("stream '{sname}' invalid CIDR '{c}': {e}"))
+            })?;
+        }
     }
 
     for (name, l) in &cfg.listeners {
@@ -352,6 +433,51 @@ fn validate_plugin(name: &str, plugin: &PluginConfig) -> Result<(), ProxyError> 
             }
             condition
         }
+        PluginConfig::Dlp {
+            condition,
+            mode,
+            detectors,
+            custom_patterns,
+            ..
+        } => {
+            validate_dlp_params(&format!("plugin '{name}'"), mode, detectors, custom_patterns)?;
+            condition
+        }
+        PluginConfig::LlmQuota {
+            condition,
+            rpm,
+            tpm,
+            ..
+        } => {
+            if *rpm == 0 && *tpm == 0 {
+                return Err(ProxyError::Config(format!(
+                    "plugin '{name}' llm_quota must set at least one of rpm > 0 or tpm > 0"
+                )));
+            }
+            condition
+        }
+        PluginConfig::Compress {
+            condition,
+            algorithms,
+            ..
+        } => {
+            if algorithms.is_empty() {
+                return Err(ProxyError::Config(format!(
+                    "plugin '{name}' compress algorithms cannot be empty"
+                )));
+            }
+            for algo in algorithms {
+                if !matches!(
+                    algo.trim().to_ascii_lowercase().as_str(),
+                    "gzip" | "br" | "brotli" | "zstd"
+                ) {
+                    return Err(ProxyError::Config(format!(
+                        "plugin '{name}' unsupported compression algorithm '{algo}'; expected 'zstd' | 'br' | 'gzip'"
+                    )));
+                }
+            }
+            condition
+        }
     };
 
     if let Some(cond) = cond_opt {
@@ -364,7 +490,10 @@ fn validate_plugin(name: &str, plugin: &PluginConfig) -> Result<(), ProxyError> 
 fn validate_upstream(name: &str, upstream: &UpstreamConfig) -> Result<(), ProxyError> {
     match upstream {
         UpstreamConfig::UpstreamPool(pool) => {
-            if !matches!(pool.lb.as_str(), "swrr" | "wlc" | "consistent_hash") {
+            if !matches!(
+                pool.lb.as_str(),
+                "swrr" | "wlc" | "consistent_hash" | "priority_failover"
+            ) {
                 return Err(ProxyError::Config(format!(
                     "upstream '{name}' unsupported lb '{}'",
                     pool.lb
@@ -379,6 +508,13 @@ fn validate_upstream(name: &str, upstream: &UpstreamConfig) -> Result<(), ProxyE
                 if sc != "BLACKHOLE" && !pool.subclusters.contains_key(sc) {
                     return Err(ProxyError::Config(format!(
                         "upstream '{name}' gslb references unknown subcluster '{sc}'"
+                    )));
+                }
+            }
+            for fo in &pool.failover_order {
+                if !pool.subclusters.contains_key(fo) {
+                    return Err(ProxyError::Config(format!(
+                        "upstream '{name}' failover_order references unknown subcluster '{fo}'"
                     )));
                 }
             }
@@ -409,6 +545,61 @@ pub fn parse_cidr_or_ip(s: &str) -> Result<IpNet, String> {
         return Ok(IpNet::from(ip));
     }
     Err(format!("not a valid IP or CIDR: {s}"))
+}
+
+fn validate_admin_role(role: &str) -> Result<(), ProxyError> {
+    if matches!(
+        role.trim().to_ascii_lowercase().as_str(),
+        "admin" | "ops" | "sec" | "auditor"
+    ) {
+        Ok(())
+    } else {
+        Err(ProxyError::Config(format!(
+            "invalid admin role '{role}'; expected 'admin' | 'ops' | 'sec' | 'auditor'"
+        )))
+    }
+}
+
+fn validate_dlp_params(
+    scope: &str,
+    mode: &str,
+    detectors: &[String],
+    custom_patterns: &std::collections::BTreeMap<String, String>,
+) -> Result<(), ProxyError> {
+    if !matches!(
+        mode.trim().to_ascii_lowercase().as_str(),
+        "block" | "mask" | "audit_only"
+    ) {
+        return Err(ProxyError::Config(format!(
+            "{scope} invalid dlp mode '{mode}'; expected 'block' | 'mask' | 'audit_only'"
+        )));
+    }
+    for det in detectors {
+        if !matches!(
+            det.trim().to_ascii_lowercase().as_str(),
+            "api_key"
+                | "cloud_credential"
+                | "private_key"
+                | "credit_card"
+                | "cn_id"
+                | "email"
+                | "phone_cn"
+                | "ssn_us"
+                | "prompt_injection"
+        ) {
+            return Err(ProxyError::Config(format!(
+                "{scope} unknown dlp detector '{det}'"
+            )));
+        }
+    }
+    for (rname, pat) in custom_patterns {
+        Regex::new(pat).map_err(|e| {
+            ProxyError::Config(format!(
+                "{scope} invalid dlp custom_pattern '{rname}' regex '{pat}': {e}"
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -457,5 +648,42 @@ escaper = "api"
 "#;
         let cfg: FerryConfig = toml::from_str(raw).unwrap();
         assert!(validate_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn test_admin_rbac_validation() {
+        let missing_creds = r#"
+[admin]
+require_auth = true
+[listeners.http]
+addr = "127.0.0.1:8080"
+"#;
+        let cfg_empty: FerryConfig = toml::from_str(missing_creds).unwrap();
+        assert!(validate_config(&cfg_empty).is_err());
+
+        let invalid_role = r#"
+[admin]
+require_auth = true
+[admin.tokens]
+"tok-1" = "root"
+[listeners.http]
+addr = "127.0.0.1:8080"
+"#;
+        let cfg_bad_role: FerryConfig = toml::from_str(invalid_role).unwrap();
+        assert!(validate_config(&cfg_bad_role).is_err());
+
+        let valid_rbac = r#"
+[admin]
+require_auth = true
+[admin.tokens]
+"tok-admin" = "admin"
+"tok-ops" = "ops"
+"tok-sec" = "sec"
+"tok-audit" = "auditor"
+[listeners.http]
+addr = "127.0.0.1:8080"
+"#;
+        let cfg_ok: FerryConfig = toml::from_str(valid_rbac).unwrap();
+        validate_config(&cfg_ok).unwrap();
     }
 }

@@ -1,11 +1,14 @@
+use arc_swap::ArcSwap;
+use ferry_audit::AuditEngine;
 use ferry_config::validate::parse_cidr_or_ip;
 use ferry_config::{resolve_secret, FerryConfig};
-use ferry_core::{ClientInfo, GeoInfo, ProxyError, RequestContext, TrafficDirection};
+use ferry_core::{AtomicPosture, ClientInfo, GeoInfo, ProxyError, RequestContext, TrafficDirection};
 use ferry_escaper::{is_private_or_metadata_ip, EgressEscaper};
 use ferry_expr::Condition;
 use ferry_mirror::{CompiledMirrorRule, MirrorFanout, MirrorRuleSpec, MirrorTarget};
-use ferry_plugin::{build_plugin, HttpPlugin};
+use ferry_plugin::{build_plugin_with_runtime, HttpPlugin};
 use ferry_router::{country_to_region, DomainMatcher, GeoResolver, MatchOutcome, TraceStep};
+use ferry_trace::{XRayVerifier, DEFAULT_XRAY_CLOCK_SKEW_SECS};
 use http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -91,10 +94,30 @@ pub struct CompiledEgressSnapshot {
     pub listeners: BTreeMap<String, Arc<CompiledEgressListener>>,
     pub policies_by_listener: BTreeMap<String, Vec<Arc<CompiledEgressPolicy>>>,
     pub escapers: BTreeMap<String, Arc<EgressEscaper>>,
+    pub xray_verifier: XRayVerifier,
+    pub max_hops: u32,
 }
 
 impl CompiledEgressSnapshot {
     pub fn compile(cfg: &FerryConfig) -> Result<Self, ProxyError> {
+        Self::compile_with_runtime(cfg, Arc::new(AtomicPosture::default()), None)
+    }
+
+    pub fn compile_with_runtime(
+        cfg: &FerryConfig,
+        posture: Arc<AtomicPosture>,
+        audit: Option<Arc<ArcSwap<AuditEngine>>>,
+    ) -> Result<Self, ProxyError> {
+        let resolved_hmac = match &cfg.trace.hmac_secret {
+            Some(raw) => Some(resolve_secret(raw)?.into_bytes()),
+            None => None,
+        };
+        let xray_verifier = XRayVerifier::new(
+            resolved_hmac,
+            DEFAULT_XRAY_CLOCK_SKEW_SECS,
+            &cfg.trace.trusted_cidrs,
+        );
+        let max_hops = cfg.trace.max_hops;
         let mut geo_resolver = GeoResolver::new(cfg.geo.trusted_country_header.clone());
         for entry in &cfg.geo.cidrs {
             let net = parse_cidr_or_ip(&entry.cidr).map_err(ProxyError::Config)?;
@@ -128,7 +151,10 @@ impl CompiledEgressSnapshot {
 
         let mut plugins_map = BTreeMap::new();
         for (name, pcfg) in &cfg.plugins {
-            plugins_map.insert(name.clone(), build_plugin(name, pcfg)?);
+            plugins_map.insert(
+                name.clone(),
+                build_plugin_with_runtime(name, pcfg, Arc::clone(&posture), audit.clone())?,
+            );
         }
 
         let mut policies_by_listener: BTreeMap<String, Vec<Arc<CompiledEgressPolicy>>> =
@@ -284,6 +310,8 @@ impl CompiledEgressSnapshot {
             listeners,
             policies_by_listener,
             escapers,
+            xray_verifier,
+            max_hops,
         })
     }
 

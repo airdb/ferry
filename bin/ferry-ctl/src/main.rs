@@ -1,13 +1,13 @@
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
-use ferry_config::FileConfigStore;
+use ferry_config::{resolve_secret, FileConfigStore};
 use ferry_proxy::{CompiledSnapshot, SimulateRequest};
-use ferry_trace::{DomainTraceDetail, RequestTrace};
+use ferry_trace::{sign_xray_token, DomainTraceDetail, RequestTrace};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Parser, Debug)]
 #[command(name = "ferry-ctl", version, about = "Ferry operations & diagnostics CLI")]
@@ -89,11 +89,46 @@ enum Commands {
         /// Filter recent list by direction (`ingress` | `egress`)
         #[arg(long)]
         direction: Option<String>,
+        /// Optional Admin API Bearer token (falls back to `FERRY_ADMIN_TOKEN` env var)
+        #[arg(long)]
+        admin_token: Option<String>,
         /// Output raw JSON
         #[arg(long, default_value_t = false)]
         json: bool,
         #[arg(long, default_value_t = 3)]
         timeout_secs: u64,
+    },
+    /// Generate an HMAC-SHA256 signed `X-Ferry-Trace` token for authenticated public X-Ray diagnosis
+    TraceToken {
+        /// HMAC secret string or `env://VAR` / `file://PATH` (falls back to `FERRY_TRACE_SECRET` env var)
+        #[arg(long)]
+        secret: Option<String>,
+        /// Optional explicit Unix timestamp (defaults to current UTC epoch seconds)
+        #[arg(long)]
+        unix_ts: Option<u64>,
+    },
+    /// Stream real-time ephemeral Live Tap request traces from Admin `/api/traces/tap`
+    Tap {
+        #[arg(long, default_value = "127.0.0.1:9090")]
+        admin: String,
+        #[arg(long)]
+        admin_token: Option<String>,
+        #[arg(long)]
+        direction: Option<String>,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        path_prefix: Option<String>,
+        #[arg(long)]
+        status_min: Option<u16>,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long, default_value_t = 30)]
+        ttl_secs: u64,
+        #[arg(long, default_value_t = 50)]
+        max_events: usize,
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 
@@ -204,6 +239,7 @@ fn main() -> Result<()> {
             admin,
             admins,
             direction,
+            admin_token,
             json,
             timeout_secs,
         } => {
@@ -215,12 +251,62 @@ fn main() -> Result<()> {
                     .collect(),
                 None => vec![normalize_admin_addr(&admin)],
             };
+            let resolved_token = admin_token
+                .or_else(|| std::env::var("FERRY_ADMIN_TOKEN").ok())
+                .filter(|s| !s.trim().is_empty());
             run_trace_cli(
                 id.as_deref(),
                 &endpoints,
                 direction.as_deref(),
+                resolved_token.as_deref(),
                 json,
                 Duration::from_secs(timeout_secs.max(1)),
+            )?;
+        }
+        Commands::TraceToken { secret, unix_ts } => {
+            let raw = match secret.or_else(|| std::env::var("FERRY_TRACE_SECRET").ok()) {
+                Some(s) if !s.trim().is_empty() => resolve_secret(&s)?,
+                _ => bail!(
+                    "missing HMAC secret: pass --secret <SECRET_OR_ENV://...> or export FERRY_TRACE_SECRET"
+                ),
+            };
+            let ts = unix_ts.unwrap_or_else(|| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+            });
+            let token = sign_xray_token(raw.as_bytes(), ts);
+            println!("{token}");
+            eprintln!("# Ready-to-use curl header:\n#   -H \"X-Ferry-Trace: {token}\"");
+        }
+        Commands::Tap {
+            admin,
+            admin_token,
+            direction,
+            host,
+            path_prefix,
+            status_min,
+            reason,
+            ttl_secs,
+            max_events,
+            json,
+        } => {
+            let ep = normalize_admin_addr(&admin);
+            let resolved_token = admin_token
+                .or_else(|| std::env::var("FERRY_ADMIN_TOKEN").ok())
+                .filter(|s| !s.trim().is_empty());
+            run_tap_cli(
+                &ep,
+                resolved_token.as_deref(),
+                direction.as_deref(),
+                host.as_deref(),
+                path_prefix.as_deref(),
+                status_min,
+                reason.as_deref(),
+                ttl_secs,
+                max_events,
+                json,
             )?;
         }
     }
@@ -498,9 +584,18 @@ fn normalize_admin_addr(raw: &str) -> String {
         .to_string()
 }
 
-fn http_get_json_body(addr: &str, path: &str, timeout: Duration) -> Result<(u16, String)> {
+fn http_get_json_body(
+    addr: &str,
+    path: &str,
+    admin_token: Option<&str>,
+    timeout: Duration,
+) -> Result<(u16, String)> {
+    let auth_hdr = match admin_token {
+        Some(tok) => format!("Authorization: Bearer {}\r\n", tok.trim()),
+        None => String::new(),
+    };
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nUser-Agent: ferry-ctl-trace\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}User-Agent: ferry-ctl-trace\r\nConnection: close\r\n\r\n"
     );
     let (status, full) = send_raw_http(addr, &req, timeout)?;
     let body = full
@@ -514,6 +609,7 @@ fn run_trace_cli(
     id_opt: Option<&str>,
     endpoints: &[String],
     direction: Option<&str>,
+    admin_token: Option<&str>,
     as_json: bool,
     timeout: Duration,
 ) -> Result<()> {
@@ -521,16 +617,26 @@ fn run_trace_cli(
         let mut all_spans: Vec<RequestTrace> = Vec::new();
         for ep in endpoints {
             let path = format!("/api/traces/{id}");
-            if let Ok((200, body)) = http_get_json_body(ep, &path, timeout) {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
-                    if let Some(arr) = val.get("spans") {
-                        if let Ok(mut spans) =
-                            serde_json::from_value::<Vec<RequestTrace>>(arr.clone())
-                        {
-                            all_spans.append(&mut spans);
+            match http_get_json_body(ep, &path, admin_token, timeout) {
+                Ok((200, body)) => {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
+                        if let Some(arr) = val.get("spans") {
+                            if let Ok(mut spans) =
+                                serde_json::from_value::<Vec<RequestTrace>>(arr.clone())
+                            {
+                                all_spans.append(&mut spans);
+                            }
                         }
                     }
                 }
+                Ok((status @ (401 | 403), _)) => {
+                    bail!(
+                        "admin endpoint '{}' returned HTTP {} (pass --admin-token <TOKEN> or export FERRY_ADMIN_TOKEN)",
+                        ep,
+                        status
+                    );
+                }
+                _ => {}
             }
         }
         if all_spans.is_empty() {
@@ -556,7 +662,14 @@ fn run_trace_cli(
         _ => "/api/traces?limit=30".to_string(),
     };
     for ep in endpoints {
-        let (status, body) = http_get_json_body(ep, &query_path, timeout)?;
+        let (status, body) = http_get_json_body(ep, &query_path, admin_token, timeout)?;
+        if status == 401 || status == 403 {
+            bail!(
+                "admin endpoint '{}' returned HTTP {} (pass --admin-token <TOKEN> or export FERRY_ADMIN_TOKEN)",
+                ep,
+                status
+            );
+        }
         if status == 200 {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
                 if let Some(arr) = val.get("items") {
@@ -737,4 +850,124 @@ fn render_multi_hop_waterfall(query_id: &str, spans: &[RequestTrace]) {
         }
         println!("----------------------------------------------------------------------------------------");
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_tap_cli(
+    addr: &str,
+    admin_token: Option<&str>,
+    direction: Option<&str>,
+    host: Option<&str>,
+    path_prefix: Option<&str>,
+    status_min: Option<u16>,
+    reason: Option<&str>,
+    ttl_secs: u64,
+    max_events: usize,
+    as_json: bool,
+) -> Result<()> {
+    let mut qp = vec![
+        format!("ttl_secs={}", ttl_secs.clamp(1, 300)),
+        format!("max_events={}", max_events.clamp(1, 1000)),
+    ];
+    if let Some(d) = direction.filter(|s| !s.is_empty()) {
+        qp.push(format!("direction={d}"));
+    }
+    if let Some(h) = host.filter(|s| !s.is_empty()) {
+        qp.push(format!("host={h}"));
+    }
+    if let Some(p) = path_prefix.filter(|s| !s.is_empty()) {
+        qp.push(format!("path_prefix={p}"));
+    }
+    if let Some(sm) = status_min {
+        qp.push(format!("status_min={sm}"));
+    }
+    if let Some(rc) = reason.filter(|s| !s.is_empty()) {
+        qp.push(format!("reason={rc}"));
+    }
+
+    let path = format!("/api/traces/tap?{}", qp.join("&"));
+    let auth_hdr = match admin_token {
+        Some(tok) => format!("Authorization: Bearer {}\r\n", tok.trim()),
+        None => String::new(),
+    };
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}User-Agent: ferry-ctl-tap\r\nConnection: close\r\n\r\n"
+    );
+
+    let mut stream = TcpStream::connect(addr)?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(ttl_secs.clamp(1, 300) + 5)))?;
+    stream.write_all(req.as_bytes())?;
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line)?;
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if status_code == 401 || status_code == 403 {
+        bail!(
+            "admin tap endpoint '{}' returned HTTP {} (pass --admin-token <TOKEN> or export FERRY_ADMIN_TOKEN)",
+            addr,
+            status_code
+        );
+    }
+    if status_code != 200 {
+        bail!("admin tap endpoint '{}' returned HTTP {}", addr, status_code);
+    }
+
+    // Consume HTTP response headers until blank line
+    loop {
+        let mut hdr = String::new();
+        let n = reader.read_line(&mut hdr)?;
+        if n == 0 || hdr == "\r\n" || hdr == "\n" {
+            break;
+        }
+    }
+
+    for line_res in reader.lines() {
+        let Ok(line) = line_res else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        if as_json {
+            println!("{trimmed}");
+            continue;
+        }
+        if let Ok(trace) = serde_json::from_str::<RequestTrace>(trimmed) {
+            let stages_str = trace
+                .stages
+                .iter()
+                .map(|s| format!("{}:{:.2}ms", s.name, s.duration_ms))
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            println!(
+                "[TAP {}] {} | HTTP {} | {:>6.2}ms | {} | {} {}{} | [{}]",
+                trace.node_id,
+                trace.direction.as_str().to_ascii_uppercase(),
+                trace.status,
+                trace.total_ms,
+                trace.reason_code,
+                trace.method,
+                trace.host,
+                if trace.direction.as_str() == "ingress" {
+                    trace.path.as_str()
+                } else {
+                    ""
+                },
+                stages_str
+            );
+        } else if let Ok(ev) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if let Some(ev_name) = ev.get("event").and_then(|v| v.as_str()) {
+                eprintln!("# [ferry-ctl tap] {ev_name}");
+                if matches!(ev_name, "tap_expired" | "tap_limit_reached") {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
 }

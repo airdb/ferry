@@ -17,7 +17,7 @@ pub use headers::{
     rfc9209_error_token, ProxyStatusMode,
 };
 pub use recorder::{
-    convert_trace_steps, DomainTraceDetail, FlightRecorder, MatchStepRecord, RequestTimeline,
-    RequestTrace, StageOutcome, StageSpan, UpstreamAttemptRecord,
-    DEFAULT_FLIGHT_RECORDER_MAX_ENTRIES, DEFAULT_SLOW_THRESHOLD_MS,
+    convert_trace_steps, DomainTraceDetail, FlightRecorder, MatchStepRecord, ReasonCountRow,
+    RequestTimeline, RequestTrace, StageOutcome, StageSpan, TapFilter, TapSubscription,
+    UpstreamAttemptRecord, DEFAULT_FLIGHT_RECORDER_MAX_ENTRIES, DEFAULT_SLOW_THRESHOLD_MS,
 };

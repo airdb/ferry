@@ -12,7 +12,7 @@ use ferry_core::{ProxyError, SimpleResponse};
 use http::{HeaderValue, StatusCode};
 use std::sync::Arc;
 
-pub use pool::{SelectedPeer, UpstreamPool};
+pub use pool::{rewrite_json_model_field, LbAlgorithm, SelectedPeer, UpstreamPool};
 pub use static_fs::StaticFsEscaper as StaticFsUpstream;
 
 #[derive(Clone)]

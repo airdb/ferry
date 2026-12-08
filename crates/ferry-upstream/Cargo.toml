@@ -11,5 +11,6 @@ ferry-core.workspace = true
 http.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true

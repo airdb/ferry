@@ -10,11 +10,18 @@ pub fn rfc9209_error_token(reason_code: &str) -> &'static str {
         | "ING_AUTH_FAILED"
         | "ING_WAF_BLOCK"
         | "ING_WAF_CHALLENGE"
+        | "ING_DLP_BLOCK"
         | "ING_AUDIT_ICAP_BLOCK"
         | "EGR_POLICY_DENY_DOMAIN"
         | "EGR_POLICY_NO_MATCH"
+        | "EGR_DLP_BLOCK"
         | "EGR_ESCAPER_DENY" => "access_denied",
-        "ING_RATE_LIMITED" | "EGR_RATE_LIMITED" => "limit_exceeded",
+        "ING_RATE_LIMITED"
+        | "EGR_RATE_LIMITED"
+        | "ING_LLM_TPM_LIMITED"
+        | "ING_LLM_RPM_LIMITED"
+        | "EGR_LLM_TPM_LIMITED"
+        | "EGR_LLM_RPM_LIMITED" => "limit_exceeded",
         "ING_UPSTREAM_BLACKHOLE" | "ING_UPSTREAM_NO_HEALTHY" => "destination_unavailable",
         "ING_UPSTREAM_CONNECT_ERR" | "EGR_DIAL_CONNECT_ERR" => "connection_refused",
         "ING_UPSTREAM_TIMEOUT" | "EGR_DIAL_TIMEOUT" => "connection_timeout",

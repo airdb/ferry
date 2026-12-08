@@ -3,7 +3,7 @@ use arc_swap::ArcSwap;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use bytes::Bytes;
-use ferry_audit::AuditEngine;
+use ferry_audit::{AuditDecision, AuditEngine};
 use ferry_core::{
     ClientInfo, MetricsStore, PluginAction, ProxyError, RequestContext, SimpleResponse,
     TrafficDirection,
@@ -15,8 +15,9 @@ use ferry_mirror::MirrorStatsHub;
 use ferry_trace::{
     convert_trace_steps, format_proxy_status_scoped, format_server_timing, redact_header_map,
     DomainTraceDetail, FlightRecorder, MatchStepRecord, ProxyStatusMode, RequestTimeline,
-    RequestTrace, StageOutcome, StageSpan, TraceContext, XRayVerifier, DEFAULT_MAX_HOPS,
+    RequestTrace, StageOutcome, StageSpan, TraceContext,
 };
+use ferry_transport::HttpKeepAlivePool;
 use http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
@@ -37,7 +38,7 @@ pub struct EgressServer {
     metrics: Arc<MetricsStore>,
     recorder: Arc<FlightRecorder>,
     mirror_hub: Arc<MirrorStatsHub>,
-    xray_verifier: XRayVerifier,
+    conn_pool: Arc<HttpKeepAlivePool>,
 }
 
 struct EgressTraceState {
@@ -91,13 +92,31 @@ impl EgressServer {
         recorder: Arc<FlightRecorder>,
         mirror_hub: Arc<MirrorStatsHub>,
     ) -> Arc<Self> {
+        Self::with_full_runtime(
+            snapshot,
+            audit,
+            metrics,
+            recorder,
+            mirror_hub,
+            Arc::new(HttpKeepAlivePool::default()),
+        )
+    }
+
+    pub fn with_full_runtime(
+        snapshot: Arc<ArcSwap<CompiledEgressSnapshot>>,
+        audit: Arc<ArcSwap<AuditEngine>>,
+        metrics: Arc<MetricsStore>,
+        recorder: Arc<FlightRecorder>,
+        mirror_hub: Arc<MirrorStatsHub>,
+        conn_pool: Arc<HttpKeepAlivePool>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             snapshot,
             audit,
             metrics,
             recorder,
             mirror_hub,
-            xray_verifier: XRayVerifier::default(),
+            conn_pool,
         })
     }
 
@@ -172,7 +191,7 @@ impl EgressServer {
         let trace_ctx = TraceContext::from_headers_verified(
             req.headers(),
             Some(client.real_ip),
-            Some(&self.xray_verifier),
+            Some(&snap.xray_verifier),
         );
         let Some(listener) = snap.listeners.get(&listener_name) else {
             return Ok(text_response(
@@ -268,7 +287,7 @@ impl EgressServer {
         };
 
         // 0. Multi-hop Proxy Loop Detection (`X-Ferry-Via` / `X-Ferry-Hop`)
-        if let Some(loop_err) = trace_ctx.check_loop(&node_id, DEFAULT_MAX_HOPS) {
+        if let Some(loop_err) = trace_ctx.check_loop(&node_id, snap.max_hops) {
             ctx.audit_verdict = "BLOCK_PROXY_LOOP".into();
             ctx.response_status = Some(StatusCode::LOOP_DETECTED);
             let mut resp = text_response(StatusCode::LOOP_DETECTED, &loop_err);
@@ -582,7 +601,7 @@ impl EgressServer {
             }
         };
 
-        // 5. Dial via ferry-escaper (propagating multi-hop trace headers across ProxyChain CONNECT!)
+        // 5. Connect / Forward (with LIFO Keep-Alive connection pooling for Plain HTTP Direct!)
         let connect_meta = ConnectTraceMeta {
             request_id: ctx.request_id.clone(),
             traceparent: trace_ctx.format_traceparent(),
@@ -590,69 +609,71 @@ impl EgressServer {
             via: trace_ctx.next_via(&node_id),
             xray: trace_ctx.xray,
         };
-        let dial_t0 = tstate.timeline.begin();
-        let dial_outcome = match policy
-            .escaper
-            .connect_with_trace(&dst_host, dst_port, verified_addr, Some(&connect_meta))
-            .await
-        {
-            Ok(out) => {
-                tstate.parent_proxy_status = out.parent_proxy_status.clone();
-                tstate.parent_server_timing = out.parent_server_timing.clone();
-                let dialed = verified_addr
-                    .map(|a| a.to_string())
-                    .unwrap_or_else(|| format!("chain->{}", format_host_port(&dst_host, dst_port)));
-                tstate.dialed_addr = Some(dialed.clone());
-                tstate.timeline.end_stage(
-                    "escaper_dial",
-                    dial_t0,
-                    StageOutcome::Ok,
-                    Some(dialed),
-                );
-                out
-            }
-            Err(dial_err) => {
-                tstate.parent_proxy_status = dial_err.parent_proxy_status.clone();
-                tstate.parent_server_timing = dial_err.parent_server_timing.clone();
-                let msg = dial_err.error.to_string();
-                let rcode = if dial_err.parent_status.is_some() {
-                    "EGR_CHAIN_PARENT_REJECT"
-                } else if matches!(dial_err.error, ProxyError::UpstreamTimeout { .. }) {
-                    "EGR_DIAL_TIMEOUT"
-                } else {
-                    "EGR_DIAL_CONNECT_ERR"
-                };
-                // Preserve parent HTTP status when sensible (e.g. 403/407/508) or map via ProxyError
-                let sc = dial_err
-                    .parent_status
-                    .and_then(|c| StatusCode::from_u16(c).ok())
-                    .filter(|s| s.as_u16() >= 400)
-                    .unwrap_or_else(|| dial_err.error.status_code());
-                tstate.timeline.end_stage(
-                    "escaper_dial",
-                    dial_t0,
-                    StageOutcome::Error,
-                    Some(msg.clone()),
-                );
-                ctx.response_status = Some(sc);
-                let mut resp = text_response(sc, &msg);
-                self.finalize_and_record(
-                    &ctx,
-                    &mut tstate,
-                    sc.as_u16(),
-                    rcode,
-                    Some(&msg),
-                    resp.headers_mut(),
-                );
-                self.finish_policy_logging(&policy, &ctx, Some(rcode)).await;
-                return Ok(resp);
-            }
-        };
-        let upstream_stream = dial_outcome.stream;
-        ctx.upstream_addr = tstate.dialed_addr.clone();
 
-        // 6a. HTTPS CONNECT Tunnel
+        // 5a. HTTPS CONNECT Tunnel
         if method == Method::CONNECT {
+            let dial_t0 = tstate.timeline.begin();
+            let dial_outcome = match policy
+                .escaper
+                .connect_with_trace(&dst_host, dst_port, verified_addr, Some(&connect_meta))
+                .await
+            {
+                Ok(out) => {
+                    tstate.parent_proxy_status = out.parent_proxy_status.clone();
+                    tstate.parent_server_timing = out.parent_server_timing.clone();
+                    let dialed = verified_addr
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|| {
+                            format!("chain->{}", format_host_port(&dst_host, dst_port))
+                        });
+                    tstate.dialed_addr = Some(dialed.clone());
+                    tstate.timeline.end_stage(
+                        "escaper_dial",
+                        dial_t0,
+                        StageOutcome::Ok,
+                        Some(dialed),
+                    );
+                    out
+                }
+                Err(dial_err) => {
+                    tstate.parent_proxy_status = dial_err.parent_proxy_status.clone();
+                    tstate.parent_server_timing = dial_err.parent_server_timing.clone();
+                    let msg = dial_err.error.to_string();
+                    let rcode = if dial_err.parent_status.is_some() {
+                        "EGR_CHAIN_PARENT_REJECT"
+                    } else if matches!(dial_err.error, ProxyError::UpstreamTimeout { .. }) {
+                        "EGR_DIAL_TIMEOUT"
+                    } else {
+                        "EGR_DIAL_CONNECT_ERR"
+                    };
+                    let sc = dial_err
+                        .parent_status
+                        .and_then(|c| StatusCode::from_u16(c).ok())
+                        .filter(|s| s.as_u16() >= 400)
+                        .unwrap_or_else(|| dial_err.error.status_code());
+                    tstate.timeline.end_stage(
+                        "escaper_dial",
+                        dial_t0,
+                        StageOutcome::Error,
+                        Some(msg.clone()),
+                    );
+                    ctx.response_status = Some(sc);
+                    let mut resp = text_response(sc, &msg);
+                    self.finalize_and_record(
+                        &ctx,
+                        &mut tstate,
+                        sc.as_u16(),
+                        rcode,
+                        Some(&msg),
+                        resp.headers_mut(),
+                    );
+                    self.finish_policy_logging(&policy, &ctx, Some(rcode)).await;
+                    return Ok(resp);
+                }
+            };
+            let upstream_stream = dial_outcome.stream;
+            ctx.upstream_addr = tstate.dialed_addr.clone();
+
             let mut resp = Response::builder()
                 .status(StatusCode::OK)
                 .body(full_body(Bytes::new()))
@@ -710,7 +731,14 @@ impl EgressServer {
                             ctx.bytes_in,
                             ctx.bytes_out,
                         );
-                        srv_c.record_trace_snapshot(&ctx, &tstate, 200, "OK", None, &captured_resp_headers);
+                        srv_c.record_trace_snapshot(
+                            &ctx,
+                            &tstate,
+                            200,
+                            "OK",
+                            None,
+                            &captured_resp_headers,
+                        );
                         srv_c.finish_policy_logging(&pol_c, &ctx, None).await;
                     }
                     Err(e) => {
@@ -721,39 +749,8 @@ impl EgressServer {
             return Ok(resp);
         }
 
-        // 6b. Plain HTTP Forward Proxy
-        let fwd_t0 = tstate.timeline.begin();
-        let io = TokioIo::new(upstream_stream);
-        let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
-            Ok(pair) => pair,
-            Err(e) => {
-                let msg = e.to_string();
-                tstate.timeline.end_stage(
-                    "http_forward",
-                    fwd_t0,
-                    StageOutcome::Error,
-                    Some(msg.clone()),
-                );
-                ctx.response_status = Some(StatusCode::BAD_GATEWAY);
-                let mut resp = text_response(StatusCode::BAD_GATEWAY, &msg);
-                self.finalize_and_record(
-                    &ctx,
-                    &mut tstate,
-                    502,
-                    "EGR_UPSTREAM_PROTOCOL",
-                    Some(&msg),
-                    resp.headers_mut(),
-                );
-                self.finish_policy_logging(&policy, &ctx, Some("EGR_UPSTREAM_PROTOCOL"))
-                    .await;
-                return Ok(resp);
-            }
-        };
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-
-        let body_bytes = match req.into_body().collect().await {
+        // 5b. Plain HTTP Forward Proxy
+        let mut body_bytes = match req.into_body().collect().await {
             Ok(c) => c.to_bytes(),
             Err(e) => {
                 return Ok(text_response(StatusCode::BAD_REQUEST, &e.to_string()));
@@ -761,50 +758,92 @@ impl EgressServer {
         };
         ctx.bytes_in = body_bytes.len() as u64;
 
-        let path_and_query = ctx.full_uri_path();
-        let uri: Uri = path_and_query
-            .parse()
-            .unwrap_or_else(|_| Uri::from_static("/"));
-        let mut out_req = Request::builder().method(method).uri(uri);
-        for (k, v) in &ctx.request_headers {
-            let lower = k.as_str().to_ascii_lowercase();
-            if matches!(
-                lower.as_str(),
-                "proxy-authorization"
-                    | "proxy-connection"
-                    | "connection"
-                    | "keep-alive"
-                    | "x-ferry-hop"
-                    | "x-ferry-via"
-            ) {
+        // Outbound Body Plugin Pipeline (Prompt DLP Masking/Blocking & LLM Token Quota!)
+        for plugin in &policy.plugins {
+            if !plugin.matches(&ctx) {
                 continue;
             }
-            out_req = out_req.header(k, v);
+            let pbt0 = tstate.timeline.begin();
+            let stage_name = format!("plugin_body:{}", plugin.name());
+            match plugin
+                .on_request_body_chunk(&mut ctx, &mut body_bytes, true)
+                .await
+            {
+                Ok(PluginAction::Continue) => {
+                    if matches!(plugin.category(), "dlp" | "llm_quota" | "waf") {
+                        tstate
+                            .timeline
+                            .end_stage(stage_name, pbt0, StageOutcome::Ok, None);
+                    }
+                }
+                Ok(PluginAction::ShortCircuit(sresp)) => {
+                    let sc = sresp.status.as_u16();
+                    let rcode = classify_plugin_code("EGR", plugin.category(), sc);
+                    tstate.timeline.end_stage(
+                        stage_name,
+                        pbt0,
+                        StageOutcome::ShortCircuit,
+                        Some(format!("status={sc} code={rcode}")),
+                    );
+                    ctx.response_status = Some(sresp.status);
+                    let mut resp = simple_to_hyper(sresp);
+                    self.finalize_and_record(
+                        &ctx,
+                        &mut tstate,
+                        sc,
+                        rcode,
+                        Some(&ctx.audit_verdict),
+                        resp.headers_mut(),
+                    );
+                    self.finish_policy_logging(&policy, &ctx, Some(rcode)).await;
+                    return Ok(resp);
+                }
+                Err(err) => {
+                    let sc = err.status_code();
+                    let msg = err.to_string();
+                    tstate
+                        .timeline
+                        .end_stage(stage_name, pbt0, StageOutcome::Error, Some(msg.clone()));
+                    ctx.response_status = Some(sc);
+                    let mut resp = text_response(sc, &msg);
+                    self.finalize_and_record(
+                        &ctx,
+                        &mut tstate,
+                        sc.as_u16(),
+                        "EGR_PLUGIN_ERR",
+                        Some(&msg),
+                        resp.headers_mut(),
+                    );
+                    self.finish_policy_logging(&policy, &ctx, Some("EGR_PLUGIN_ERR"))
+                        .await;
+                    return Ok(resp);
+                }
+            }
         }
-        if !ctx.request_headers.contains_key(header::HOST) {
-            let host_val = if dst_host.contains(':') {
-                format!("[{dst_host}]")
-            } else {
-                dst_host.clone()
-            };
-            out_req = out_req.header(header::HOST, host_val);
-        }
-        out_req = out_req
-            .header(HeaderName::from_static("x-request-id"), &ctx.request_id)
-            .header(
-                HeaderName::from_static("traceparent"),
-                trace_ctx.format_traceparent(),
-            )
-            .header(
-                HeaderName::from_static("x-ferry-hop"),
-                trace_ctx.hop.to_string(),
-            )
-            .header(
-                HeaderName::from_static("x-ferry-via"),
-                trace_ctx.next_via(&node_id),
-            );
 
-        let mirror_handle = if !policy.mirror_fanout.is_empty() {
+        // Global `[audit.dlp]` Outbound Payload Guard (linked with `ferry-audit` WORM chain!)
+        if let AuditDecision::Block(sresp) =
+            self.audit
+                .load_full()
+                .audit_egress_payload(&mut ctx, &policy.escaper_name, &mut body_bytes)
+        {
+            let sc = sresp.status.as_u16();
+            ctx.response_status = Some(sresp.status);
+            let mut resp = simple_to_hyper(sresp);
+            self.finalize_and_record(
+                &ctx,
+                &mut tstate,
+                sc,
+                "EGR_DLP_BLOCK",
+                Some(&ctx.audit_verdict),
+                resp.headers_mut(),
+            );
+            self.finish_policy_logging(&policy, &ctx, Some("EGR_DLP_BLOCK"))
+                .await;
+            return Ok(resp);
+        }
+
+        let mut mirror_handle = if !policy.mirror_fanout.is_empty() {
             Some(policy.mirror_fanout.dispatch(
                 &policy.name,
                 &ctx,
@@ -816,88 +855,270 @@ impl EgressServer {
             None
         };
 
-        let built_req = out_req.body(Full::new(body_bytes)).unwrap();
-
-        match sender.send_request(built_req).await {
-            Ok(resp) => {
-                let sc = resp.status();
-                ctx.response_status = Some(sc);
-                let (parts, body) = resp.into_parts();
-                let bytes = body
-                    .collect()
-                    .await
-                    .map(|c| c.to_bytes())
-                    .unwrap_or_default();
-                ctx.bytes_out = bytes.len() as u64;
-                if let Some(mh) = mirror_handle {
-                    mh.notify_primary(sc.as_u16(), ctx.elapsed_ms(), &bytes);
+        let build_egress_req = |b: Bytes| -> Request<Full<Bytes>> {
+            let path_and_query = ctx.full_uri_path();
+            let uri: Uri = path_and_query
+                .parse()
+                .unwrap_or_else(|_| Uri::from_static("/"));
+            let mut out_req = Request::builder().method(method.clone()).uri(uri);
+            for (k, v) in &ctx.request_headers {
+                let lower = k.as_str().to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "proxy-authorization"
+                        | "proxy-connection"
+                        | "connection"
+                        | "keep-alive"
+                        | "x-ferry-hop"
+                        | "x-ferry-via"
+                ) {
+                    continue;
                 }
-                tstate.timeline.end_stage(
-                    "http_forward",
-                    fwd_t0,
-                    StageOutcome::Ok,
-                    Some(format!("status={} bytes={}", sc.as_u16(), ctx.bytes_out)),
-                );
-
-                // Merge any upstream Proxy-Status / Server-Timing returned by a downstream HTTP hop
-                if tstate.parent_proxy_status.is_none() {
-                    tstate.parent_proxy_status = parts
-                        .headers
-                        .get("proxy-status")
-                        .and_then(|v| v.to_str().ok())
-                        .map(ToOwned::to_owned);
-                }
-                if tstate.parent_server_timing.is_none() {
-                    tstate.parent_server_timing = parts
-                        .headers
-                        .get("server-timing")
-                        .and_then(|v| v.to_str().ok())
-                        .map(ToOwned::to_owned);
-                }
-
-                self.audit.load_full().record_egress_departure(
-                    &ctx,
-                    &policy.escaper_name,
-                    parts.status.as_u16(),
-                    ctx.bytes_in,
-                    ctx.bytes_out,
-                );
-                let mut rebuilt = Response::from_parts(parts, full_body(bytes));
-                rebuilt.headers_mut().remove(header::TRANSFER_ENCODING);
-                self.finalize_and_record(
-                    &ctx,
-                    &mut tstate,
-                    sc.as_u16(),
-                    "OK",
-                    None,
-                    rebuilt.headers_mut(),
-                );
-                self.finish_policy_logging(&policy, &ctx, None).await;
-                Ok(rebuilt)
+                out_req = out_req.header(k, v);
             }
-            Err(e) => {
-                let msg = e.to_string();
-                tstate.timeline.end_stage(
-                    "http_forward",
-                    fwd_t0,
-                    StageOutcome::Error,
-                    Some(msg.clone()),
+            if !ctx.request_headers.contains_key(header::HOST) {
+                let host_val = if dst_host.contains(':') {
+                    format!("[{dst_host}]")
+                } else {
+                    dst_host.clone()
+                };
+                out_req = out_req.header(header::HOST, host_val);
+            }
+            out_req = out_req
+                .header(HeaderName::from_static("x-request-id"), &ctx.request_id)
+                .header(
+                    HeaderName::from_static("traceparent"),
+                    trace_ctx.format_traceparent(),
+                )
+                .header(
+                    HeaderName::from_static("x-ferry-hop"),
+                    trace_ctx.hop.to_string(),
+                )
+                .header(
+                    HeaderName::from_static("x-ferry-via"),
+                    trace_ctx.next_via(&node_id),
                 );
-                ctx.response_status = Some(StatusCode::BAD_GATEWAY);
-                let mut resp = text_response(StatusCode::BAD_GATEWAY, &msg);
-                self.finalize_and_record(
-                    &ctx,
-                    &mut tstate,
-                    502,
-                    "EGR_UPSTREAM_PROTOCOL",
-                    Some(&msg),
-                    resp.headers_mut(),
-                );
-                self.finish_policy_logging(&policy, &ctx, Some("EGR_UPSTREAM_PROTOCOL"))
-                    .await;
-                Ok(resp)
+            out_req.body(Full::new(b)).unwrap()
+        };
+
+        let pool_key_opt = match (verified_addr, policy.escaper.as_ref()) {
+            (Some(vaddr), EgressEscaper::Direct { .. }) => {
+                Some(format!("egress://{}:{vaddr}", policy.escaper_name))
+            }
+            _ => None,
+        };
+
+        // Fast path: reuse warm Keep-Alive connection keyed by Anti-SSRF-verified SocketAddr
+        let mut reused_resp_opt = None;
+        if let Some(ref pool_key) = pool_key_opt {
+            if let Some(mut pooled_sender) = self.conn_pool.checkout(pool_key) {
+                let reuse_t0 = tstate.timeline.begin();
+                if let Ok(resp) = pooled_sender
+                    .send_request(build_egress_req(body_bytes.clone()))
+                    .await
+                {
+                    let dialed = verified_addr.map(|a| a.to_string()).unwrap_or_default();
+                    tstate.dialed_addr = Some(dialed.clone());
+                    tstate.timeline.end_stage(
+                        "escaper_dial",
+                        reuse_t0,
+                        StageOutcome::Ok,
+                        Some(format!("{dialed} (reused=true)")),
+                    );
+                    reused_resp_opt = Some((resp, pooled_sender, reuse_t0, true));
+                }
             }
         }
+
+        let (resp, sender, fwd_t0, reused) = if let Some(hit) = reused_resp_opt {
+            hit
+        } else {
+            if pool_key_opt.is_some() {
+                self.conn_pool.record_miss();
+            }
+            let dial_t0 = tstate.timeline.begin();
+            let dial_outcome = match policy
+                .escaper
+                .connect_with_trace(&dst_host, dst_port, verified_addr, Some(&connect_meta))
+                .await
+            {
+                Ok(out) => {
+                    tstate.parent_proxy_status = out.parent_proxy_status.clone();
+                    tstate.parent_server_timing = out.parent_server_timing.clone();
+                    let dialed = verified_addr
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|| {
+                            format!("chain->{}", format_host_port(&dst_host, dst_port))
+                        });
+                    tstate.dialed_addr = Some(dialed.clone());
+                    tstate.timeline.end_stage(
+                        "escaper_dial",
+                        dial_t0,
+                        StageOutcome::Ok,
+                        Some(dialed),
+                    );
+                    out
+                }
+                Err(dial_err) => {
+                    tstate.parent_proxy_status = dial_err.parent_proxy_status.clone();
+                    tstate.parent_server_timing = dial_err.parent_server_timing.clone();
+                    let msg = dial_err.error.to_string();
+                    let rcode = if dial_err.parent_status.is_some() {
+                        "EGR_CHAIN_PARENT_REJECT"
+                    } else if matches!(dial_err.error, ProxyError::UpstreamTimeout { .. }) {
+                        "EGR_DIAL_TIMEOUT"
+                    } else {
+                        "EGR_DIAL_CONNECT_ERR"
+                    };
+                    let sc = dial_err
+                        .parent_status
+                        .and_then(|c| StatusCode::from_u16(c).ok())
+                        .filter(|s| s.as_u16() >= 400)
+                        .unwrap_or_else(|| dial_err.error.status_code());
+                    tstate.timeline.end_stage(
+                        "escaper_dial",
+                        dial_t0,
+                        StageOutcome::Error,
+                        Some(msg.clone()),
+                    );
+                    ctx.response_status = Some(sc);
+                    let mut resp = text_response(sc, &msg);
+                    self.finalize_and_record(
+                        &ctx,
+                        &mut tstate,
+                        sc.as_u16(),
+                        rcode,
+                        Some(&msg),
+                        resp.headers_mut(),
+                    );
+                    self.finish_policy_logging(&policy, &ctx, Some(rcode)).await;
+                    return Ok(resp);
+                }
+            };
+
+            let out_req = build_egress_req(body_bytes);
+            let fwd_t0 = tstate.timeline.begin();
+            let mut sender = match self
+                .conn_pool
+                .handshake_stream(dial_outcome.stream, &dst_host, false)
+                .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    ctx.upstream_addr = tstate.dialed_addr.clone();
+                    let msg = e.to_string();
+                    tstate.timeline.end_stage(
+                        "http_forward",
+                        fwd_t0,
+                        StageOutcome::Error,
+                        Some(msg.clone()),
+                    );
+                    ctx.response_status = Some(StatusCode::BAD_GATEWAY);
+                    let mut resp = text_response(StatusCode::BAD_GATEWAY, &msg);
+                    self.finalize_and_record(
+                        &ctx,
+                        &mut tstate,
+                        502,
+                        "EGR_UPSTREAM_PROTOCOL",
+                        Some(&msg),
+                        resp.headers_mut(),
+                    );
+                    self.finish_policy_logging(&policy, &ctx, Some("EGR_UPSTREAM_PROTOCOL"))
+                        .await;
+                    return Ok(resp);
+                }
+            };
+
+            match sender.send_request(out_req).await {
+                Ok(r) => (r, sender, fwd_t0, false),
+                Err(e) => {
+                    ctx.upstream_addr = tstate.dialed_addr.clone();
+                    let msg = e.to_string();
+                    tstate.timeline.end_stage(
+                        "http_forward",
+                        fwd_t0,
+                        StageOutcome::Error,
+                        Some(msg.clone()),
+                    );
+                    ctx.response_status = Some(StatusCode::BAD_GATEWAY);
+                    let mut resp = text_response(StatusCode::BAD_GATEWAY, &msg);
+                    self.finalize_and_record(
+                        &ctx,
+                        &mut tstate,
+                        502,
+                        "EGR_UPSTREAM_PROTOCOL",
+                        Some(&msg),
+                        resp.headers_mut(),
+                    );
+                    self.finish_policy_logging(&policy, &ctx, Some("EGR_UPSTREAM_PROTOCOL"))
+                        .await;
+                    return Ok(resp);
+                }
+            }
+        };
+        ctx.upstream_addr = tstate.dialed_addr.clone();
+
+        let sc = resp.status();
+        ctx.response_status = Some(sc);
+        let (parts, body) = resp.into_parts();
+        let bytes = body
+            .collect()
+            .await
+            .map(|c| c.to_bytes())
+            .unwrap_or_default();
+        if let Some(pool_key) = pool_key_opt {
+            self.conn_pool.put_back(pool_key, sender, &parts.headers);
+        }
+        ctx.bytes_out = bytes.len() as u64;
+        if let Some(mh) = mirror_handle.take() {
+            mh.notify_primary(sc.as_u16(), ctx.elapsed_ms(), &bytes);
+        }
+        tstate.timeline.end_stage(
+            "http_forward",
+            fwd_t0,
+            StageOutcome::Ok,
+            Some(format!(
+                "status={} bytes={} reused={reused}",
+                sc.as_u16(),
+                ctx.bytes_out
+            )),
+        );
+
+        // Merge any upstream Proxy-Status / Server-Timing returned by a downstream HTTP hop
+        if tstate.parent_proxy_status.is_none() {
+            tstate.parent_proxy_status = parts
+                .headers
+                .get("proxy-status")
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
+        }
+        if tstate.parent_server_timing.is_none() {
+            tstate.parent_server_timing = parts
+                .headers
+                .get("server-timing")
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
+        }
+
+        self.audit.load_full().record_egress_departure(
+            &ctx,
+            &policy.escaper_name,
+            parts.status.as_u16(),
+            ctx.bytes_in,
+            ctx.bytes_out,
+        );
+        let mut rebuilt = Response::from_parts(parts, full_body(bytes));
+        rebuilt.headers_mut().remove(header::TRANSFER_ENCODING);
+        self.finalize_and_record(
+            &ctx,
+            &mut tstate,
+            sc.as_u16(),
+            "OK",
+            None,
+            rebuilt.headers_mut(),
+        );
+        self.finish_policy_logging(&policy, &ctx, None).await;
+        Ok(rebuilt)
     }
 
     fn finalize_and_record(
@@ -940,6 +1161,7 @@ impl EgressServer {
         detail: Option<&str>,
         resp_headers: &HeaderMap,
     ) {
+        self.recorder.observe_outcome("egress", reason_code);
         let total_ms = tstate.timeline.total_ms();
         let triggers = self.recorder.should_record(
             status,
@@ -1090,6 +1312,8 @@ fn attach_standard_headers(
 fn classify_plugin_code(prefix: &str, category: &str, status: u16) -> &'static str {
     match (prefix, category, status) {
         (_, "ip_acl", _) => "EGR_IP_ACL_DENY",
+        (_, "dlp", _) => "EGR_DLP_BLOCK",
+        (_, "llm_quota", _) => "EGR_LLM_TPM_LIMITED",
         (_, "rate_limit", _) | (_, _, 429) => "EGR_RATE_LIMITED",
         (_, "waf", _) => "EGR_WAF_BLOCK",
         _ => "EGR_PLUGIN_BLOCK",

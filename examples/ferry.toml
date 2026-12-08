@@ -6,6 +6,18 @@ mode = "standalone"
 graceful_shutdown_secs = 30
 admin_addr = "127.0.0.1:9090"
 
+# Optional Admin Control Plane (:9090) Authentication & 4-Role RBAC (`admin` | `ops` | `sec` | `auditor`):
+# [admin]
+# require_auth = true
+# public_metrics = false
+# [admin.tokens]
+# "env://FERRY_ADMIN_TOKEN" = "admin"   # Full read/write
+# "env://FERRY_OPS_TOKEN"   = "ops"     # Cache purge & simulators (cannot switch Security Posture)
+# "env://FERRY_SEC_TOKEN"   = "sec"     # Security Posture switch & traces (cannot purge Cache)
+# "env://FERRY_AUDIT_TOKEN" = "auditor" # Strictly GET/HEAD read-only
+# [admin.users]
+# soc_oncall = { password = "env://SOC_ADMIN_PASS", role = "sec" }
+
 [basic.timeouts]
 tls_handshake_secs = 10
 client_header_secs = 15
@@ -235,3 +247,50 @@ allow_ports = []
 block_private_ips = true
 plugins = ["rate_guard", "compliance_audit"]
 escaper = "direct_default"
+
+# ==============================================================================
+# OPTIONAL: AI GATEWAY (DLP + TPM/RPM QUOTA + MULTI-MODEL FAILOVER), COMPRESSION,
+#           TRACE SECURITY & L4 TCP/UDP TRANSPARENT STREAM PROXIES
+# ==============================================================================
+# [trace]
+# max_entries = 500
+# slow_threshold_ms = 500.0
+# max_hops = 8
+# hmac_secret = "env://FERRY_TRACE_SECRET"
+#
+# [audit.dlp]
+# enabled = true
+# mode = "mask" # "block" | "mask" | "audit_only" (escalates to "block" in Wartime/Lockdown)
+# detectors = ["api_key", "cloud_credential", "private_key", "credit_card", "cn_id", "prompt_injection"]
+#
+# [plugins.ai_quota]
+# category = "llm_quota"
+# key = "tenant+model"
+# rpm = 120
+# tpm = 100000
+#
+# [plugins.resp_compress]
+# category = "compress"
+# algorithms = ["zstd", "br", "gzip"]
+# min_bytes = 256
+#
+# [ingress.upstreams.llm_failover_pool]
+# type = "upstream_pool"
+# lb = "priority_failover"
+# failover_order = ["primary_gpt4o", "backup_qwen"]
+# retry = { max_tries = 2, budget_ratio = 1.0, on = ["connect_error", "timeout", "http_429", "http_502", "http_503"], allow_non_idempotent = true }
+# [ingress.upstreams.llm_failover_pool.subclusters.primary_gpt4o]
+# model_override = "gpt-4o"
+# host_override = "api.openai.com"
+# api_key = "env://OPENAI_API_KEY"
+# targets = [{ addr = "10.10.1.10:8080", weight = 10 }]
+# [ingress.upstreams.llm_failover_pool.subclusters.backup_qwen]
+# model_override = "qwen2.5-72b-instruct"
+# targets = [{ addr = "10.10.2.10:8000", weight = 10 }]
+#
+# [streams.postgres_l4]
+# protocol = "tcp" # "tcp" | "udp"
+# listen = "127.0.0.1:15432"
+# proxy_protocol_v1 = true
+# allow_cidrs = ["127.0.0.1/32", "10.0.0.0/8"]
+# targets = [{ addr = "127.0.0.1:5432", weight = 10 }]

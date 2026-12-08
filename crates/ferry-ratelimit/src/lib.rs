@@ -14,8 +14,12 @@ pub mod bandwidth;
 pub mod conn;
 pub mod headers;
 pub mod limiter;
+pub mod token_quota;
 
 pub use bandwidth::BandwidthLimiter;
 pub use conn::{ConnGuard, ConnLimiter};
 pub use headers::apply_ratelimit_headers;
 pub use limiter::{Algorithm, RateLimitDecision, RateLimitSpec, RateLimiter};
+pub use token_quota::{
+    estimate_llm_request_tokens, extract_llm_response_usage, TokenQuotaDecision, TokenQuotaLimiter,
+};

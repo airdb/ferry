@@ -1,15 +1,20 @@
 pub mod audit_log;
 pub mod auth;
+pub mod compress;
+pub mod dlp;
 pub mod headers;
 pub mod honeypot;
 pub mod ip_acl;
+pub mod llm_quota;
 pub mod rate_limit;
 pub mod rewrite;
 pub mod tag;
 pub mod waf;
 
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::Bytes;
+use ferry_audit::AuditEngine;
 use ferry_config::PluginConfig;
 use ferry_core::{AtomicPosture, PluginAction, ProxyError, RequestContext, SimpleResponse};
 use ferry_expr::Condition;
@@ -79,6 +84,15 @@ pub fn build_plugin_with_posture(
     name: &str,
     cfg: &PluginConfig,
     posture: Arc<AtomicPosture>,
+) -> Result<Arc<dyn HttpPlugin>, ProxyError> {
+    build_plugin_with_runtime(name, cfg, posture, None)
+}
+
+pub fn build_plugin_with_runtime(
+    name: &str,
+    cfg: &PluginConfig,
+    posture: Arc<AtomicPosture>,
+    audit: Option<Arc<ArcSwap<AuditEngine>>>,
 ) -> Result<Arc<dyn HttpPlugin>, ProxyError> {
     match cfg {
         PluginConfig::IpAcl {
@@ -230,6 +244,54 @@ pub fn build_plugin_with_posture(
             *tarpit_delay_ms,
             *status_code,
             posture,
+        )?)),
+        PluginConfig::Dlp {
+            condition,
+            mode,
+            max_scan_bytes,
+            detectors,
+            custom_patterns,
+        } => Ok(Arc::new(dlp::DlpPlugin::new(
+            name,
+            condition.as_deref(),
+            mode,
+            *max_scan_bytes,
+            detectors,
+            custom_patterns,
+            posture,
+            audit,
+        )?)),
+        PluginConfig::LlmQuota {
+            condition,
+            key,
+            rpm,
+            tpm,
+            burst_tokens,
+            max_entries,
+            emit_headers,
+        } => Ok(Arc::new(llm_quota::LlmQuotaPlugin::new(
+            name,
+            condition.as_deref(),
+            key,
+            *rpm,
+            *tpm,
+            *burst_tokens,
+            *max_entries,
+            *emit_headers,
+        )?)),
+        PluginConfig::Compress {
+            condition,
+            algorithms,
+            min_bytes,
+            level,
+            mime_types,
+        } => Ok(Arc::new(compress::CompressPlugin::new(
+            name,
+            condition.as_deref(),
+            algorithms,
+            *min_bytes,
+            *level,
+            mime_types,
         )?)),
     }
 }

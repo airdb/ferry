@@ -1,0 +1,80 @@
+name: Ferry CI
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  rust-verify:
+    name: Build, Test & Purple Team Drill
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build all binaries with zero warnings
+        run: cargo build --bins
+
+      - name: Run workspace unit & live E2E integration tests
+        run: cargo test
+
+      - name: Validate standalone & Docker TOML configurations
+        run: |
+          ./target/debug/ferry -c examples/ferry.toml --test
+          ./target/debug/ferry -c deploy/ferry.docker.toml --test
+
+      - name: Run offline Route & Condition DSL simulation
+        run: |
+          ./target/debug/ferry-ctl simulate \
+            -c examples/ferry.toml \
+            --host api.example.com \
+            --path /v1/orders \
+            --ip 203.0.113.10 \
+            -H "X-Canary: true"
+
+      - name: Run live Purple Team defense scorecard (ferry-ctl drill)
+        run: |
+          ./target/debug/ferry -c examples/ferry.toml &
+          FERRY_PID=$!
+          trap "kill ${FERRY_PID} 2>/dev/null || true" EXIT
+          for i in $(seq 1 25); do
+            if ./target/debug/ferry-ctl ping --addr 127.0.0.1:9090 --path /ping >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.2
+          done
+          ./target/debug/ferry-ctl ping --addr 127.0.0.1:9090 --path /ping
+          ./target/debug/ferry-ctl drill --ingress-addr 127.0.0.1:8080 --egress-addr 127.0.0.1:3128
+
+  docker-musl:
+    name: Static Musl Docker Image (airdb/rustbox)
+    runs-on: ubuntu-latest
+    needs: rust-verify
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build static musl Ferry container image
+        run: docker build -t ferry:ci .
+
+      - name: Verify static musl binaries & config preflight inside container
+        run: |
+          docker run --rm ferry:ci --version
+          docker run --rm ferry:ci -c /etc/ferry/ferry.toml --test
