@@ -30,7 +30,18 @@ pub fn rfc9209_error_token(reason_code: &str) -> &'static str {
     }
 }
 
-/// Builds an RFC 9209 `Proxy-Status` header value, preserving and appending onto any upstream/parent hop entry.
+/// Controls whether `Proxy-Status` masks internal topology (default public safe view)
+/// or exposes node names, multi-hop chains, `next-hop`, and diagnostic details (authenticated X-Ray view).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyStatusMode {
+    /// Public-safe view: masks node_id to `ferry`, hides internal multi-hop chain & `next-hop`,
+    /// and formats `details="<REASON_CODE> (<request_id>)"`.
+    Safe,
+    /// Authenticated X-Ray view: exposes real `node_id`, upstream hop list, `next-hop`, and detailed root cause.
+    Verbose,
+}
+
+/// Builds an RFC 9209 `Proxy-Status` header value in `Verbose` mode (preserving multi-hop chain).
 pub fn format_proxy_status(
     node_id: &str,
     reason_code: &str,
@@ -38,6 +49,43 @@ pub fn format_proxy_status(
     detail: Option<&str>,
     upstream_existing: Option<&str>,
 ) -> String {
+    format_proxy_status_scoped(
+        ProxyStatusMode::Verbose,
+        node_id,
+        "",
+        reason_code,
+        status,
+        None,
+        detail,
+        upstream_existing,
+    )
+}
+
+/// Builds an RFC 9209 `Proxy-Status` header respecting `Safe` (anti-topology-leakage) vs `Verbose` (X-Ray) mode.
+#[allow(clippy::too_many_arguments)]
+pub fn format_proxy_status_scoped(
+    mode: ProxyStatusMode,
+    node_id: &str,
+    request_id: &str,
+    reason_code: &str,
+    status: u16,
+    next_hop: Option<&str>,
+    detail: Option<&str>,
+    upstream_existing: Option<&str>,
+) -> String {
+    if mode == ProxyStatusMode::Safe {
+        if reason_code == "OK" {
+            return format!("ferry; received-status={status}");
+        }
+        let err_tok = rfc9209_error_token(reason_code);
+        let safe_detail = if request_id.is_empty() {
+            reason_code.to_string()
+        } else {
+            format!("{reason_code} ({})", sanitize_quoted(request_id))
+        };
+        return format!("ferry; error={err_tok}; details=\"{safe_detail}\"");
+    }
+
     let clean_node = sanitize_token(node_id);
     if let Some(prev) = upstream_existing.filter(|s| !s.trim().is_empty()) {
         if reason_code == "OK" || reason_code == "EGR_CHAIN_PARENT_REJECT" {
@@ -52,11 +100,15 @@ pub fn format_proxy_status(
     }
 
     let err_tok = rfc9209_error_token(reason_code);
+    let nh_part = match next_hop.filter(|s| !s.trim().is_empty()) {
+        Some(nh) => format!("; next-hop=\"{}\"", sanitize_quoted(nh)),
+        None => String::new(),
+    };
     let msg = match detail {
         Some(d) if !d.is_empty() => format!("{reason_code}: {}", sanitize_quoted(d)),
         _ => reason_code.to_string(),
     };
-    format!("{clean_node}; error={err_tok}; details=\"{msg}\"")
+    format!("{clean_node}; error={err_tok}{nh_part}; details=\"{msg}\"")
 }
 
 /// Builds a W3C `Server-Timing` header value, prepending any downstream/parent hop timings for multi-hop waterfalls.
@@ -173,5 +225,37 @@ mod tests {
             Some("ferry-dmz-hk.dial;dur=4.10"),
         );
         assert!(st.starts_with("ferry-dmz-hk.dial;dur=4.10, ferry-corp-bj.dns_resolve;dur=6.25"));
+
+        // Public Safe Mode masks topology (node_id -> "ferry", hides next-hop & raw IP details)
+        let safe_ps = format_proxy_status_scoped(
+            ProxyStatusMode::Safe,
+            "ferry-docker-edge",
+            "req-01J9X8K2M4",
+            "EGR_SSRF_PRIVATE_IP",
+            403,
+            Some("169.254.169.254:80"),
+            Some("anti-SSRF blocked private IP 169.254.169.254"),
+            Some(&hop2_ps),
+        );
+        assert_eq!(
+            safe_ps,
+            "ferry; error=destination_ip_prohibited; details=\"EGR_SSRF_PRIVATE_IP (req-01J9X8K2M4)\""
+        );
+
+        // Verbose X-Ray Mode exposes real node_id, next-hop, and detailed root cause
+        let verbose_ps = format_proxy_status_scoped(
+            ProxyStatusMode::Verbose,
+            "ferry-docker-edge",
+            "req-01J9X8K2M4",
+            "ING_UPSTREAM_TIMEOUT",
+            504,
+            Some("10.20.1.8:8080"),
+            Some("attempt 2/2 after 3001ms"),
+            None,
+        );
+        assert_eq!(
+            verbose_ps,
+            "ferry-docker-edge; error=connection_timeout; next-hop=\"10.20.1.8:8080\"; details=\"ING_UPSTREAM_TIMEOUT: attempt 2/2 after 3001ms\""
+        );
     }
 }

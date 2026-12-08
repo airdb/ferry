@@ -13,9 +13,9 @@ use ferry_escaper::{
 };
 use ferry_mirror::MirrorStatsHub;
 use ferry_trace::{
-    convert_trace_steps, format_proxy_status, format_server_timing, redact_header_map,
-    DomainTraceDetail, FlightRecorder, MatchStepRecord, RequestTimeline, RequestTrace,
-    StageOutcome, StageSpan, TraceContext, XRayVerifier, DEFAULT_MAX_HOPS,
+    convert_trace_steps, format_proxy_status_scoped, format_server_timing, redact_header_map,
+    DomainTraceDetail, FlightRecorder, MatchStepRecord, ProxyStatusMode, RequestTimeline,
+    RequestTrace, StageOutcome, StageSpan, TraceContext, XRayVerifier, DEFAULT_MAX_HOPS,
 };
 use http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::combinators::BoxBody;
@@ -196,6 +196,7 @@ impl EgressServer {
                     "req-invalid",
                     "EGR_BAD_TARGET",
                     400,
+                    None,
                     Some("missing destination authority"),
                     &trace_ctx,
                     &[],
@@ -664,6 +665,7 @@ impl EgressServer {
                 &ctx.request_id,
                 "OK",
                 200,
+                tstate.dialed_addr.as_deref(),
                 None,
                 &trace_ctx,
                 tstate.timeline.stages(),
@@ -908,12 +910,17 @@ impl EgressServer {
         resp_headers: &mut HeaderMap,
     ) {
         let total_ms = tstate.timeline.total_ms();
+        let next_hop_str = tstate
+            .dialed_addr
+            .clone()
+            .unwrap_or_else(|| format_host_port(&tstate.dst_host, tstate.dst_port));
         attach_standard_headers(
             resp_headers,
             &tstate.node_id,
             &ctx.request_id,
             reason_code,
             status,
+            Some(&next_hop_str),
             detail,
             &tstate.trace_ctx,
             tstate.timeline.stages(),
@@ -1041,6 +1048,7 @@ fn attach_standard_headers(
     request_id: &str,
     reason_code: &str,
     status: u16,
+    next_hop: Option<&str>,
     detail: Option<&str>,
     trace_ctx: &TraceContext,
     stages: &[StageSpan],
@@ -1052,12 +1060,26 @@ fn attach_standard_headers(
         headers.insert(HeaderName::from_static("x-request-id"), v);
     }
     if status >= 400 || reason_code != "OK" || parent_proxy_status.is_some() || trace_ctx.xray {
-        let ps = format_proxy_status(node_id, reason_code, status, detail, parent_proxy_status);
+        let mode = if trace_ctx.xray {
+            ProxyStatusMode::Verbose
+        } else {
+            ProxyStatusMode::Safe
+        };
+        let ps = format_proxy_status_scoped(
+            mode,
+            node_id,
+            request_id,
+            reason_code,
+            status,
+            next_hop,
+            detail,
+            parent_proxy_status,
+        );
         if let Ok(v) = HeaderValue::from_str(&ps) {
             headers.insert(HeaderName::from_static("proxy-status"), v);
         }
     }
-    if trace_ctx.xray || parent_server_timing.is_some() {
+    if trace_ctx.xray {
         let st = format_server_timing(node_id, stages, total_ms, parent_server_timing);
         if let Ok(v) = HeaderValue::from_str(&st) {
             headers.insert(HeaderName::from_static("server-timing"), v);

@@ -10,9 +10,10 @@ use ferry_core::{
 };
 use ferry_mirror::MirrorStatsHub;
 use ferry_trace::{
-    convert_trace_steps, format_proxy_status, format_server_timing, redact_header_map,
-    DomainTraceDetail, FlightRecorder, MatchStepRecord, RequestTimeline, RequestTrace,
-    StageOutcome, TraceContext, UpstreamAttemptRecord, XRayVerifier, DEFAULT_MAX_HOPS,
+    convert_trace_steps, format_proxy_status_scoped, format_server_timing, redact_header_map,
+    DomainTraceDetail, FlightRecorder, MatchStepRecord, ProxyStatusMode, RequestTimeline,
+    RequestTrace, StageOutcome, TraceContext, UpstreamAttemptRecord, XRayVerifier,
+    DEFAULT_MAX_HOPS,
 };
 use ferry_transport::{parse_proxy_protocol_v1, resolve_client_ip};
 use ferry_upstream::{Upstream, UpstreamPool};
@@ -1032,10 +1033,22 @@ impl IngressServer {
             || tstate.upstream_proxy_status.is_some()
             || tstate.trace_ctx.xray
         {
-            let ps = format_proxy_status(
+            let mode = if tstate.trace_ctx.xray {
+                ProxyStatusMode::Verbose
+            } else {
+                ProxyStatusMode::Safe
+            };
+            let next_hop = ctx
+                .upstream_addr
+                .as_deref()
+                .or_else(|| tstate.attempts.last().map(|a| a.target.as_str()));
+            let ps = format_proxy_status_scoped(
+                mode,
                 &tstate.node_id,
+                &ctx.request_id,
                 reason_code,
                 status,
+                next_hop,
                 detail,
                 tstate.upstream_proxy_status.as_deref(),
             );
@@ -1043,7 +1056,7 @@ impl IngressServer {
                 resp_headers.insert(HeaderName::from_static("proxy-status"), v);
             }
         }
-        if tstate.trace_ctx.xray || tstate.upstream_server_timing.is_some() {
+        if tstate.trace_ctx.xray {
             let st = format_server_timing(
                 &tstate.node_id,
                 tstate.timeline.stages(),

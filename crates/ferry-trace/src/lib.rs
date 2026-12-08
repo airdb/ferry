@@ -13,7 +13,8 @@ pub use context::{
     sign_xray_token, TraceContext, XRayVerifier, DEFAULT_MAX_HOPS, DEFAULT_XRAY_CLOCK_SKEW_SECS,
 };
 pub use headers::{
-    format_proxy_status, format_server_timing, redact_header_map, rfc9209_error_token,
+    format_proxy_status, format_proxy_status_scoped, format_server_timing, redact_header_map,
+    rfc9209_error_token, ProxyStatusMode,
 };
 pub use recorder::{
     convert_trace_steps, DomainTraceDetail, FlightRecorder, MatchStepRecord, RequestTimeline,
