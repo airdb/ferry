@@ -9,4 +9,5 @@ anyhow.workspace = true
 clap.workspace = true
 ferry-config.workspace = true
 ferry-proxy.workspace = true
+ferry-trace.workspace = true
 serde_json.workspace = true

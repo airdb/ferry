@@ -5,6 +5,7 @@ use ferry_config::{AuditConfig, FerryConfig, FileConfigStore};
 use ferry_core::{AtomicPosture, MetricsStore, ProxyError};
 use ferry_egress::{CompiledEgressSnapshot, EgressServer};
 use ferry_ingress::{CompiledIngressSnapshot, IngressServer};
+use ferry_trace::FlightRecorder;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
@@ -50,12 +51,14 @@ pub struct FerryEngine {
     egress_server: Arc<EgressServer>,
     metrics: Arc<MetricsStore>,
     posture: Arc<AtomicPosture>,
+    recorder: Arc<FlightRecorder>,
 }
 
 impl FerryEngine {
     pub fn new(mut cfg: FerryConfig) -> Result<Arc<Self>, ProxyError> {
         cfg.normalize();
         let posture = Arc::new(AtomicPosture::default());
+        let recorder = Arc::new(FlightRecorder::default());
         let audit = build_audit_engine(&cfg.audit, Arc::clone(&posture));
         let egress_compiled = Arc::new(CompiledEgressSnapshot::compile(&cfg)?);
         let ingress_compiled =
@@ -66,15 +69,17 @@ impl FerryEngine {
         let egress_snapshot = Arc::new(ArcSwap::from(egress_compiled));
         let audit_engine = Arc::new(ArcSwap::from(audit));
 
-        let ingress_server = IngressServer::new(
+        let ingress_server = IngressServer::with_recorder(
             Arc::clone(&ingress_snapshot),
             Arc::clone(&audit_engine),
             Arc::clone(&metrics),
+            Arc::clone(&recorder),
         );
-        let egress_server = EgressServer::new(
+        let egress_server = EgressServer::with_recorder(
             Arc::clone(&egress_snapshot),
             Arc::clone(&audit_engine),
             Arc::clone(&metrics),
+            Arc::clone(&recorder),
         );
 
         Ok(Arc::new(Self {
@@ -85,6 +90,7 @@ impl FerryEngine {
             egress_server,
             metrics,
             posture,
+            recorder,
         }))
     }
 
@@ -106,6 +112,10 @@ impl FerryEngine {
 
     pub fn posture(&self) -> &Arc<AtomicPosture> {
         &self.posture
+    }
+
+    pub fn recorder(&self) -> &Arc<FlightRecorder> {
+        &self.recorder
     }
 
     /// Atomic zero-downtime hot reload for Ingress, Egress, and Audit Engine (preserving runtime SecurityPosture).

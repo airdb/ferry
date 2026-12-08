@@ -84,6 +84,7 @@ pub struct CompiledEgressPolicy {
 }
 
 pub struct CompiledEgressSnapshot {
+    pub node_name: String,
     pub geo_resolver: GeoResolver,
     pub listeners: BTreeMap<String, Arc<CompiledEgressListener>>,
     pub policies_by_listener: BTreeMap<String, Vec<Arc<CompiledEgressPolicy>>>,
@@ -251,6 +252,7 @@ impl CompiledEgressSnapshot {
         }
 
         Ok(Self {
+            node_name: cfg.basic.name.clone(),
             geo_resolver,
             listeners,
             policies_by_listener,

@@ -2,6 +2,7 @@ use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use ferry_config::FileConfigStore;
 use ferry_proxy::{CompiledSnapshot, SimulateRequest};
+use ferry_trace::{DomainTraceDetail, RequestTrace};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -73,6 +74,25 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         skip_honeypot: bool,
         #[arg(long, default_value_t = 5)]
+        timeout_secs: u64,
+    },
+    /// Inspect FlightRecorder request traces & multi-hop stage waterfalls (Ingress & Egress)
+    Trace {
+        /// Request-ID or Trace-ID to inspect (omit to list recent recorded traces)
+        id: Option<String>,
+        /// Single node Admin address (`host:port` or `http://host:port`)
+        #[arg(long, default_value = "127.0.0.1:9090")]
+        admin: String,
+        /// Comma-separated Admin addresses for multi-tier Ingress/Egress cascade aggregation
+        #[arg(long)]
+        admins: Option<String>,
+        /// Filter recent list by direction (`ingress` | `egress`)
+        #[arg(long)]
+        direction: Option<String>,
+        /// Output raw JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        #[arg(long, default_value_t = 3)]
         timeout_secs: u64,
     },
 }
@@ -176,6 +196,30 @@ fn main() -> Result<()> {
                 &path_prefix,
                 skip_egress,
                 skip_honeypot,
+                Duration::from_secs(timeout_secs.max(1)),
+            )?;
+        }
+        Commands::Trace {
+            id,
+            admin,
+            admins,
+            direction,
+            json,
+            timeout_secs,
+        } => {
+            let endpoints: Vec<String> = match admins {
+                Some(list) => list
+                    .split(',')
+                    .map(normalize_admin_addr)
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                None => vec![normalize_admin_addr(&admin)],
+            };
+            run_trace_cli(
+                id.as_deref(),
+                &endpoints,
+                direction.as_deref(),
+                json,
                 Duration::from_secs(timeout_secs.max(1)),
             )?;
         }
@@ -444,4 +488,253 @@ fn run_purple_drill(
         bail!("purple team drill failed: {}/{} checks did not pass", total - passed_cnt, total);
     }
     Ok(())
+}
+
+fn normalize_admin_addr(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn http_get_json_body(addr: &str, path: &str, timeout: Duration) -> Result<(u16, String)> {
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nUser-Agent: ferry-ctl-trace\r\nConnection: close\r\n\r\n"
+    );
+    let (status, full) = send_raw_http(addr, &req, timeout)?;
+    let body = full
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    Ok((status, body))
+}
+
+fn run_trace_cli(
+    id_opt: Option<&str>,
+    endpoints: &[String],
+    direction: Option<&str>,
+    as_json: bool,
+    timeout: Duration,
+) -> Result<()> {
+    if let Some(id) = id_opt {
+        let mut all_spans: Vec<RequestTrace> = Vec::new();
+        for ep in endpoints {
+            let path = format!("/api/traces/{id}");
+            if let Ok((200, body)) = http_get_json_body(ep, &path, timeout) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
+                    if let Some(arr) = val.get("spans") {
+                        if let Ok(mut spans) =
+                            serde_json::from_value::<Vec<RequestTrace>>(arr.clone())
+                        {
+                            all_spans.append(&mut spans);
+                        }
+                    }
+                }
+            }
+        }
+        if all_spans.is_empty() {
+            bail!(
+                "no trace found for id '{}' across endpoints {:?}",
+                id,
+                endpoints
+            );
+        }
+        all_spans.sort_by(|a, b| a.hop.cmp(&b.hop).then_with(|| a.timestamp.cmp(&b.timestamp)));
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&all_spans)?);
+            return Ok(());
+        }
+        render_multi_hop_waterfall(id, &all_spans);
+        return Ok(());
+    }
+
+    // No ID supplied -> list recent recorded traces across endpoints
+    let mut recent: Vec<RequestTrace> = Vec::new();
+    let query_path = match direction {
+        Some(d) if !d.is_empty() => format!("/api/traces?direction={d}&limit=30"),
+        _ => "/api/traces?limit=30".to_string(),
+    };
+    for ep in endpoints {
+        let (status, body) = http_get_json_body(ep, &query_path, timeout)?;
+        if status == 200 {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
+                if let Some(arr) = val.get("items") {
+                    if let Ok(mut list) = serde_json::from_value::<Vec<RequestTrace>>(arr.clone()) {
+                        recent.append(&mut list);
+                    }
+                }
+            }
+        }
+    }
+    recent.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&recent)?);
+        return Ok(());
+    }
+    println!(
+        "{:<38} {:<16} {:<8} {:<6} {:<24} {:>8}  {}",
+        "REQUEST_ID", "NODE (HOP)", "DIR", "HTTP", "REASON_CODE", "TOTAL", "TARGET"
+    );
+    println!("{}", "-".repeat(120));
+    for t in recent.iter().take(30) {
+        let target = if t.direction.as_str() == "egress" {
+            format!("{} {}", t.method, t.host)
+        } else {
+            format!("{} {}{}", t.method, t.host, t.path)
+        };
+        println!(
+            "{:<38} {:<16} {:<8} {:<6} {:<24} {:>6.2}ms  {}",
+            t.request_id,
+            format!("{} (#{})", t.node_id, t.hop),
+            t.direction.as_str(),
+            t.status,
+            t.reason_code,
+            t.total_ms,
+            target
+        );
+    }
+    if recent.is_empty() {
+        println!("(no traces currently buffered; send errors or requests with '-H \"X-Ferry-Trace: 1\"')");
+    }
+    Ok(())
+}
+
+fn render_multi_hop_waterfall(query_id: &str, spans: &[RequestTrace]) {
+    println!("========================================================================================");
+    println!(
+        " FERRY FLIGHT RECORDER TRACE: {}  ({} hop span(s), trace_id={})",
+        query_id,
+        spans.len(),
+        spans[0].trace_id
+    );
+    println!("========================================================================================");
+
+    for sp in spans {
+        let indent = "  ".repeat((sp.hop.saturating_sub(1) as usize).min(6));
+        let via_str = if sp.via.is_empty() {
+            String::new()
+        } else {
+            format!(" via=[{}]", sp.via.join(" -> "))
+        };
+        println!(
+            "{indent}[hop={}] {} | {} | HTTP {} | {:.2}ms | {}{}",
+            sp.hop,
+            sp.node_id,
+            sp.direction.as_str().to_ascii_uppercase(),
+            sp.status,
+            sp.total_ms,
+            sp.reason_code,
+            via_str
+        );
+        println!(
+            "{indent}  Request: {} {}://{}{}  (req_id={}, client={} [{}], country={})",
+            sp.method,
+            sp.scheme,
+            sp.host,
+            if sp.direction.as_str() == "ingress" {
+                sp.path.as_str()
+            } else {
+                ""
+            },
+            sp.request_id,
+            sp.client_ip,
+            sp.ip_source,
+            sp.geo.country.as_deref().unwrap_or("-")
+        );
+        if let Some(det) = &sp.reason_detail {
+            println!("{indent}  Detail : {det}");
+        }
+
+        // Domain summary
+        match &sp.domain_detail {
+            DomainTraceDetail::Ingress {
+                tenant,
+                route,
+                upstream,
+                subcluster,
+                buffering,
+                cache_status,
+                attempts,
+                fallback_used,
+                ..
+            } => {
+                println!(
+                    "{indent}  Ingress: tenant={tenant} route={} upstream={} subcluster={} cache={cache_status} mode={buffering} fallback={fallback_used}",
+                    route.as_deref().unwrap_or("-"),
+                    upstream.as_deref().unwrap_or("-"),
+                    subcluster.as_deref().unwrap_or("-")
+                );
+                for att in attempts {
+                    println!(
+                        "{indent}    attempt#{}: target={} subcluster={} ({:.2}ms) -> {}",
+                        att.attempt,
+                        att.target,
+                        att.subcluster.as_deref().unwrap_or("-"),
+                        att.duration_ms,
+                        att.outcome
+                    );
+                }
+            }
+            DomainTraceDetail::Egress {
+                policy,
+                escaper,
+                escaper_kind,
+                dst_host,
+                dst_port,
+                dns_resolved_ips,
+                ssrf_blocked_ip,
+                dialed_addr,
+                close_reason,
+                parent_proxy_status,
+                ..
+            } => {
+                println!(
+                    "{indent}  Egress : dst={dst_host}:{dst_port} policy={} escaper={} ({}) dialed={}",
+                    policy.as_deref().unwrap_or("-"),
+                    escaper.as_deref().unwrap_or("-"),
+                    escaper_kind.as_deref().unwrap_or("-"),
+                    dialed_addr.as_deref().unwrap_or("-")
+                );
+                if !dns_resolved_ips.is_empty() {
+                    println!("{indent}    dns_ips=[{}]", dns_resolved_ips.join(", "));
+                }
+                if let Some(bip) = ssrf_blocked_ip {
+                    println!("{indent}    ssrf_blocked_ip={bip}");
+                }
+                if let Some(cr) = close_reason {
+                    println!("{indent}    tunnel_close={cr}");
+                }
+                if let Some(pps) = parent_proxy_status {
+                    println!("{indent}    parent_proxy_status={pps}");
+                }
+            }
+        }
+
+        // Stage Waterfall Bars
+        let total = sp.total_ms.max(0.001);
+        println!("{indent}  Stage Waterfall:");
+        for st in &sp.stages {
+            let bar_cells = (((st.duration_ms / total) * 24.0).round() as usize).clamp(1, 24);
+            let bar = "#".repeat(bar_cells);
+            println!(
+                "{indent}    {:<22} {:>7.2}ms |{:<24}| {}",
+                st.name,
+                st.duration_ms,
+                bar,
+                st.detail.as_deref().unwrap_or("")
+            );
+        }
+
+        if !sp.match_trace.is_empty() {
+            println!("{indent}  Rule Match Trace:");
+            for m in &sp.match_trace {
+                println!(
+                    "{indent}    [{:<7}] {:<24} (pri={}) {}",
+                    m.outcome, m.rule, m.priority, m.reason
+                );
+            }
+        }
+        println!("----------------------------------------------------------------------------------------");
+    }
 }

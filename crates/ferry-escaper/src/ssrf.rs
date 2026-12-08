@@ -35,6 +35,19 @@ fn is_private_v6(ip: Ipv6Addr) -> bool {
         || (segs[0] & 0xffc0) == 0xfe80   // fe80::/10 Link-Local
 }
 
+#[derive(Debug, Clone)]
+pub struct ResolvedTarget {
+    pub chosen: SocketAddr,
+    pub all_ips: Vec<IpAddr>,
+}
+
+#[derive(Debug)]
+pub struct SsrfResolveError {
+    pub error: ProxyError,
+    pub resolved_ips: Vec<IpAddr>,
+    pub blocked_ip: Option<IpAddr>,
+}
+
 /// Resolve `host:port` via DNS and enforce anti-SSRF check against EVERY resolved IP
 /// before dialing, preventing both direct-IP SSRF and DNS-rebinding bypasses.
 pub async fn resolve_and_verify_target(
@@ -42,6 +55,18 @@ pub async fn resolve_and_verify_target(
     port: u16,
     block_private_ips: bool,
 ) -> Result<SocketAddr, ProxyError> {
+    resolve_and_verify_target_detailed(host, port, block_private_ips)
+        .await
+        .map(|r| r.chosen)
+        .map_err(|e| e.error)
+}
+
+/// Detailed DNS + Anti-SSRF check returning all resolved IPs and any blocked private/metadata IP for FlightRecorder traces.
+pub async fn resolve_and_verify_target_detailed(
+    host: &str,
+    port: u16,
+    block_private_ips: bool,
+) -> Result<ResolvedTarget, SsrfResolveError> {
     let clean_host = host
         .trim()
         .trim_start_matches('[')
@@ -49,41 +74,64 @@ pub async fn resolve_and_verify_target(
 
     if let Ok(ip) = clean_host.parse::<IpAddr>() {
         if block_private_ips && is_private_or_metadata_ip(ip) {
-            return Err(ProxyError::Forbidden(format!(
-                "anti-SSRF blocked private/metadata target IP {ip}"
-            )));
+            return Err(SsrfResolveError {
+                error: ProxyError::Forbidden(format!(
+                    "anti-SSRF blocked private/metadata target IP {ip}"
+                )),
+                resolved_ips: vec![ip],
+                blocked_ip: Some(ip),
+            });
         }
-        return Ok(SocketAddr::new(ip, port));
+        return Ok(ResolvedTarget {
+            chosen: SocketAddr::new(ip, port),
+            all_ips: vec![ip],
+        });
     }
 
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean_host, port))
         .await
-        .map_err(|e| ProxyError::UpstreamConnect {
-            target: format!("{host}:{port}"),
-            detail: format!("DNS resolution failed: {e}"),
+        .map_err(|e| SsrfResolveError {
+            error: ProxyError::UpstreamConnect {
+                target: format!("{host}:{port}"),
+                detail: format!("DNS resolution failed: {e}"),
+            },
+            resolved_ips: vec![],
+            blocked_ip: None,
         })?
         .collect();
 
     if addrs.is_empty() {
-        return Err(ProxyError::UpstreamConnect {
-            target: format!("{host}:{port}"),
-            detail: "DNS returned no addresses".into(),
+        return Err(SsrfResolveError {
+            error: ProxyError::UpstreamConnect {
+                target: format!("{host}:{port}"),
+                detail: "DNS returned no addresses".into(),
+            },
+            resolved_ips: vec![],
+            blocked_ip: None,
         });
     }
 
+    let all_ips: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
     if block_private_ips {
         for addr in &addrs {
             if is_private_or_metadata_ip(addr.ip()) {
-                return Err(ProxyError::Forbidden(format!(
-                    "anti-SSRF blocked resolved private/metadata IP {} for host '{}'",
-                    addr.ip(),
-                    host
-                )));
+                return Err(SsrfResolveError {
+                    error: ProxyError::Forbidden(format!(
+                        "anti-SSRF blocked resolved private/metadata IP {} for host '{}'",
+                        addr.ip(),
+                        host
+                    )),
+                    resolved_ips: all_ips,
+                    blocked_ip: Some(addr.ip()),
+                });
             }
         }
     }
 
-    Ok(addrs[0])
+    Ok(ResolvedTarget {
+        chosen: addrs[0],
+        all_ips,
+    })
 }
 
 #[cfg(test)]

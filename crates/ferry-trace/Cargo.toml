@@ -1,0 +1,17 @@
+[package]
+name = "ferry-trace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+ferry-core.workspace = true
+ferry-router.workspace = true
+hmac.workspace = true
+http.workspace = true
+ipnet.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+sha2.workspace = true
+uuid.workspace = true

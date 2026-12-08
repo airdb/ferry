@@ -8,8 +8,15 @@ use ferry_core::{
     ClientInfo, MetricsStore, PluginAction, ProxyError, RequestContext, SimpleResponse,
     TrafficDirection,
 };
-use ferry_escaper::{is_private_or_metadata_ip, resolve_and_verify_target, EgressEscaper};
-use http::{header, HeaderValue, Method, Request, Response, StatusCode, Uri};
+use ferry_escaper::{
+    is_private_or_metadata_ip, resolve_and_verify_target_detailed, ConnectTraceMeta, EgressEscaper,
+};
+use ferry_trace::{
+    convert_trace_steps, format_proxy_status, format_server_timing, redact_header_map,
+    DomainTraceDetail, FlightRecorder, MatchStepRecord, RequestTimeline, RequestTrace,
+    StageOutcome, StageSpan, TraceContext, XRayVerifier, DEFAULT_MAX_HOPS,
+};
+use http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -27,6 +34,28 @@ pub struct EgressServer {
     snapshot: Arc<ArcSwap<CompiledEgressSnapshot>>,
     audit: Arc<ArcSwap<AuditEngine>>,
     metrics: Arc<MetricsStore>,
+    recorder: Arc<FlightRecorder>,
+    xray_verifier: XRayVerifier,
+}
+
+struct EgressTraceState {
+    node_id: String,
+    trace_ctx: TraceContext,
+    timeline: RequestTimeline,
+    match_steps: Vec<MatchStepRecord>,
+    policy_name: Option<String>,
+    escaper_name: Option<String>,
+    escaper_kind: Option<String>,
+    dst_host: String,
+    dst_port: u16,
+    dns_resolved_ips: Vec<String>,
+    ssrf_checked: bool,
+    ssrf_blocked_ip: Option<String>,
+    dialed_addr: Option<String>,
+    tunnel_mode: bool,
+    close_reason: Option<String>,
+    parent_proxy_status: Option<String>,
+    parent_server_timing: Option<String>,
 }
 
 impl EgressServer {
@@ -35,10 +64,21 @@ impl EgressServer {
         audit: Arc<ArcSwap<AuditEngine>>,
         metrics: Arc<MetricsStore>,
     ) -> Arc<Self> {
+        Self::with_recorder(snapshot, audit, metrics, Arc::new(FlightRecorder::default()))
+    }
+
+    pub fn with_recorder(
+        snapshot: Arc<ArcSwap<CompiledEgressSnapshot>>,
+        audit: Arc<ArcSwap<AuditEngine>>,
+        metrics: Arc<MetricsStore>,
+        recorder: Arc<FlightRecorder>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             snapshot,
             audit,
             metrics,
+            recorder,
+            xray_verifier: XRayVerifier::default(),
         })
     }
 
@@ -109,6 +149,12 @@ impl EgressServer {
         req: Request<Incoming>,
     ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
         let snap = self.snapshot.load_full();
+        let node_id = snap.node_name.clone();
+        let trace_ctx = TraceContext::from_headers_verified(
+            req.headers(),
+            Some(client.real_ip),
+            Some(&self.xray_verifier),
+        );
         let Some(listener) = snap.listeners.get(&listener_name) else {
             return Ok(text_response(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -117,13 +163,28 @@ impl EgressServer {
         };
 
         let method = req.method().clone();
+        let parse_t0 = std::time::Instant::now();
         let (dst_host, dst_port) = match extract_destination(&req) {
             Some(pair) => pair,
             None => {
-                return Ok(text_response(
+                let mut resp = text_response(
                     StatusCode::BAD_REQUEST,
                     "Unable to determine egress destination host:port",
-                ));
+                );
+                attach_standard_headers(
+                    resp.headers_mut(),
+                    &node_id,
+                    "req-invalid",
+                    "EGR_BAD_TARGET",
+                    400,
+                    Some("missing destination authority"),
+                    &trace_ctx,
+                    &[],
+                    0.1,
+                    None,
+                    None,
+                );
+                return Ok(resp);
             }
         };
 
@@ -158,59 +219,208 @@ impl EgressServer {
             .geo_resolver
             .resolve(ctx.client.real_ip, &ctx.request_headers, false);
 
+        let mut timeline = RequestTimeline::new(ctx.start_time);
+        timeline.end_stage(
+            "parse_target",
+            parse_t0,
+            StageOutcome::Ok,
+            Some(format!("{dst_host}:{dst_port}")),
+        );
+
+        let mut tstate = EgressTraceState {
+            node_id: node_id.clone(),
+            trace_ctx: trace_ctx.clone(),
+            timeline,
+            match_steps: Vec::new(),
+            policy_name: None,
+            escaper_name: None,
+            escaper_kind: None,
+            dst_host: dst_host.clone(),
+            dst_port,
+            dns_resolved_ips: Vec::new(),
+            ssrf_checked: false,
+            ssrf_blocked_ip: None,
+            dialed_addr: None,
+            tunnel_mode: method == Method::CONNECT,
+            close_reason: None,
+            parent_proxy_status: None,
+            parent_server_timing: None,
+        };
+
+        // 0. Multi-hop Proxy Loop Detection (`X-Ferry-Via` / `X-Ferry-Hop`)
+        if let Some(loop_err) = trace_ctx.check_loop(&node_id, DEFAULT_MAX_HOPS) {
+            ctx.audit_verdict = "BLOCK_PROXY_LOOP".into();
+            ctx.response_status = Some(StatusCode::LOOP_DETECTED);
+            let mut resp = text_response(StatusCode::LOOP_DETECTED, &loop_err);
+            self.finalize_and_record(
+                &ctx,
+                &mut tstate,
+                508,
+                "EGR_PROXY_LOOP",
+                Some(&loop_err),
+                resp.headers_mut(),
+            );
+            self.record_egress(&ctx, "-", 508, Some("EGR_PROXY_LOOP"));
+            return Ok(resp);
+        }
+
         // 1. Proxy-Authorization Basic Auth (if enabled on egress listener)
         if listener.require_auth {
+            let t0 = tstate.timeline.begin();
             match verify_proxy_auth(&ctx, listener) {
                 Some(user) => {
                     if let Some(gs) = listener.user_groups.get(&user) {
                         ctx.auth_groups = gs.clone();
                     }
+                    tstate.timeline.end_stage(
+                        "proxy_auth",
+                        t0,
+                        StageOutcome::Ok,
+                        Some(format!("user={user}")),
+                    );
                     ctx.auth_user = Some(user);
                 }
                 None => {
+                    tstate.timeline.end_stage(
+                        "proxy_auth",
+                        t0,
+                        StageOutcome::ShortCircuit,
+                        Some("missing_or_invalid_credentials".into()),
+                    );
                     ctx.audit_verdict = "BLOCK_PROXY_AUTH".into();
-                    self.record_egress(&ctx, "-", 407, Some("proxy_auth_required"));
-                    let mut resp =
-                        text_response(StatusCode::PROXY_AUTHENTICATION_REQUIRED, "Proxy Auth Required");
+                    ctx.response_status = Some(StatusCode::PROXY_AUTHENTICATION_REQUIRED);
+                    let mut resp = text_response(
+                        StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+                        "Proxy Auth Required",
+                    );
                     resp.headers_mut().insert(
                         header::PROXY_AUTHENTICATE,
                         HeaderValue::from_static("Basic realm=\"Ferry Egress\""),
                     );
+                    self.finalize_and_record(
+                        &ctx,
+                        &mut tstate,
+                        407,
+                        "EGR_AUTH_407",
+                        Some("Proxy-Authorization required"),
+                        resp.headers_mut(),
+                    );
+                    self.record_egress(&ctx, "-", 407, Some("EGR_AUTH_407"));
                     return Ok(resp);
                 }
             }
         }
 
-        // 2. Match Egress Policy (domain allow/deny, port allowlist, Condition DSL)
-        let policy = match snap.match_policy(&listener_name, &dst_host, dst_port, &ctx) {
-            Ok(p) => p,
+        // 2. Match Egress Policy (domain allow/deny, port allowlist, Geo/User/Group, Condition DSL)
+        let pol_t0 = tstate.timeline.begin();
+        let (pol_res, raw_trace) =
+            snap.match_policy_with_trace(&listener_name, &dst_host, dst_port, &ctx);
+        let policy = match pol_res {
+            Ok(p) => {
+                if trace_ctx.xray {
+                    tstate.match_steps = convert_trace_steps(&raw_trace);
+                }
+                tstate.timeline.end_stage(
+                    "policy_match",
+                    pol_t0,
+                    StageOutcome::Ok,
+                    Some(format!("{} -> {}", p.name, p.escaper_name)),
+                );
+                p
+            }
             Err(err) => {
+                tstate.match_steps = convert_trace_steps(&raw_trace);
+                let msg = err.to_string();
+                let rcode = if msg.contains("denied by egress policy") {
+                    "EGR_POLICY_DENY_DOMAIN"
+                } else {
+                    "EGR_POLICY_NO_MATCH"
+                };
+                tstate.timeline.end_stage(
+                    "policy_match",
+                    pol_t0,
+                    StageOutcome::ShortCircuit,
+                    Some(msg.clone()),
+                );
                 ctx.audit_verdict = "BLOCK_EGRESS_POLICY".into();
-                self.record_egress(&ctx, "-", err.status_code().as_u16(), Some("egress_policy_denied"));
-                return Ok(text_response(err.status_code(), &err.to_string()));
+                let sc = err.status_code();
+                ctx.response_status = Some(sc);
+                let mut resp = text_response(sc, &msg);
+                self.finalize_and_record(
+                    &ctx,
+                    &mut tstate,
+                    sc.as_u16(),
+                    rcode,
+                    Some(&msg),
+                    resp.headers_mut(),
+                );
+                self.record_egress(&ctx, "-", sc.as_u16(), Some(rcode));
+                return Ok(resp);
             }
         };
         ctx.route_name = Some(policy.name.clone());
         ctx.escaper_name = Some(policy.escaper_name.clone());
+        tstate.policy_name = Some(policy.name.clone());
+        tstate.escaper_name = Some(policy.escaper_name.clone());
+        tstate.escaper_kind = Some(policy.escaper.kind_str().to_string());
 
         // 3. Run shared plugin pipeline (e.g., ip_acl, rate_limit)
         for plugin in &policy.plugins {
             if !plugin.matches(&ctx) {
                 continue;
             }
+            let pt0 = tstate.timeline.begin();
+            let stage_name = format!("plugin:{}", plugin.name());
             match plugin.on_request_filter(&mut ctx).await {
-                Ok(PluginAction::Continue) => {}
+                Ok(PluginAction::Continue) => {
+                    tstate
+                        .timeline
+                        .end_stage(stage_name, pt0, StageOutcome::Ok, None);
+                }
                 Ok(PluginAction::ShortCircuit(sresp)) => {
+                    let sc = sresp.status.as_u16();
+                    let rcode = classify_plugin_code("EGR", plugin.category(), sc);
+                    tstate.timeline.end_stage(
+                        stage_name,
+                        pt0,
+                        StageOutcome::ShortCircuit,
+                        Some(format!("status={sc}")),
+                    );
                     ctx.response_status = Some(sresp.status);
-                    self.finish_policy_logging(&policy, &ctx, Some(plugin.name()))
-                        .await;
-                    return Ok(simple_to_hyper(sresp));
+                    let mut resp = simple_to_hyper(sresp);
+                    self.finalize_and_record(
+                        &ctx,
+                        &mut tstate,
+                        sc,
+                        rcode,
+                        Some(plugin.name()),
+                        resp.headers_mut(),
+                    );
+                    self.finish_policy_logging(&policy, &ctx, Some(rcode)).await;
+                    return Ok(resp);
                 }
                 Err(err) => {
-                    ctx.response_status = Some(err.status_code());
-                    self.finish_policy_logging(&policy, &ctx, Some("plugin_error"))
+                    let sc = err.status_code();
+                    let msg = err.to_string();
+                    tstate.timeline.end_stage(
+                        stage_name,
+                        pt0,
+                        StageOutcome::Error,
+                        Some(msg.clone()),
+                    );
+                    ctx.response_status = Some(sc);
+                    let mut resp = text_response(sc, &msg);
+                    self.finalize_and_record(
+                        &ctx,
+                        &mut tstate,
+                        sc.as_u16(),
+                        "EGR_PLUGIN_ERR",
+                        Some(&msg),
+                        resp.headers_mut(),
+                    );
+                    self.finish_policy_logging(&policy, &ctx, Some("EGR_PLUGIN_ERR"))
                         .await;
-                    return Ok(text_response(err.status_code(), &err.to_string()));
+                    return Ok(resp);
                 }
             }
         }
@@ -218,35 +428,117 @@ impl EgressServer {
         // 4. Anti-SSRF DNS resolution & private-IP guard (via ferry-escaper)
         let verified_addr = match policy.escaper.as_ref() {
             EgressEscaper::Direct { .. } => {
-                match resolve_and_verify_target(&dst_host, dst_port, policy.block_private_ips).await
+                let dt0 = tstate.timeline.begin();
+                match resolve_and_verify_target_detailed(
+                    &dst_host,
+                    dst_port,
+                    policy.block_private_ips,
+                )
+                .await
                 {
-                    Ok(addr) => Some(addr),
-                    Err(err) => {
-                        if matches!(err, ProxyError::Forbidden(_)) {
+                    Ok(resolved) => {
+                        tstate.dns_resolved_ips =
+                            resolved.all_ips.iter().map(|ip| ip.to_string()).collect();
+                        tstate.ssrf_checked = policy.block_private_ips;
+                        tstate.timeline.end_stage(
+                            "dns_resolve",
+                            dt0,
+                            StageOutcome::Ok,
+                            Some(format!("ips=[{}]", tstate.dns_resolved_ips.join(","))),
+                        );
+                        if policy.block_private_ips {
+                            let st0 = tstate.timeline.begin();
+                            tstate.timeline.end_stage(
+                                "anti_ssrf",
+                                st0,
+                                StageOutcome::Ok,
+                                Some("clean_public_ip".into()),
+                            );
+                        }
+                        Some(resolved.chosen)
+                    }
+                    Err(ssrf_err) => {
+                        tstate.dns_resolved_ips = ssrf_err
+                            .resolved_ips
+                            .iter()
+                            .map(|ip| ip.to_string())
+                            .collect();
+                        tstate.ssrf_checked = policy.block_private_ips;
+                        tstate.ssrf_blocked_ip = ssrf_err.blocked_ip.map(|ip| ip.to_string());
+                        let msg = ssrf_err.error.to_string();
+                        let sc = ssrf_err.error.status_code();
+                        let rcode = if matches!(ssrf_err.error, ProxyError::Forbidden(_)) {
                             self.metrics.inc_egress_ssrf_blocked();
                             ctx.audit_verdict = "BLOCK_SSRF".into();
-                        }
-                        ctx.response_status = Some(err.status_code());
-                        self.finish_policy_logging(&policy, &ctx, Some("anti_ssrf"))
-                            .await;
-                        return Ok(text_response(err.status_code(), &err.to_string()));
+                            tstate.timeline.end_stage(
+                                "dns_resolve",
+                                dt0,
+                                StageOutcome::Ok,
+                                Some(format!("ips=[{}]", tstate.dns_resolved_ips.join(","))),
+                            );
+                            let st0 = tstate.timeline.begin();
+                            tstate.timeline.end_stage(
+                                "anti_ssrf",
+                                st0,
+                                StageOutcome::ShortCircuit,
+                                Some(msg.clone()),
+                            );
+                            "EGR_SSRF_PRIVATE_IP"
+                        } else {
+                            tstate.timeline.end_stage(
+                                "dns_resolve",
+                                dt0,
+                                StageOutcome::Error,
+                                Some(msg.clone()),
+                            );
+                            "EGR_DNS_FAILED"
+                        };
+                        ctx.response_status = Some(sc);
+                        let mut resp = text_response(sc, &msg);
+                        self.finalize_and_record(
+                            &ctx,
+                            &mut tstate,
+                            sc.as_u16(),
+                            rcode,
+                            Some(&msg),
+                            resp.headers_mut(),
+                        );
+                        self.finish_policy_logging(&policy, &ctx, Some(rcode)).await;
+                        return Ok(resp);
                     }
                 }
             }
             EgressEscaper::ProxyChain { .. } => {
-                // Still block direct private IP literals before forwarding to parent proxy
                 if policy.block_private_ips {
-                    if let Ok(ip) = dst_host.parse::<std::net::IpAddr>() {
+                    tstate.ssrf_checked = true;
+                    let clean_host = strip_ipv6_brackets(&dst_host);
+                    if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
+                        tstate.dns_resolved_ips.push(ip.to_string());
                         if is_private_or_metadata_ip(ip) {
+                            let st0 = tstate.timeline.begin();
+                            tstate.ssrf_blocked_ip = Some(ip.to_string());
+                            let msg = format!("anti-SSRF blocked private/metadata IP {ip}");
+                            tstate.timeline.end_stage(
+                                "anti_ssrf",
+                                st0,
+                                StageOutcome::ShortCircuit,
+                                Some(msg.clone()),
+                            );
                             self.metrics.inc_egress_ssrf_blocked();
                             ctx.audit_verdict = "BLOCK_SSRF".into();
                             ctx.response_status = Some(StatusCode::FORBIDDEN);
-                            self.finish_policy_logging(&policy, &ctx, Some("anti_ssrf"))
+                            let mut resp = text_response(StatusCode::FORBIDDEN, &msg);
+                            self.finalize_and_record(
+                                &ctx,
+                                &mut tstate,
+                                403,
+                                "EGR_SSRF_PRIVATE_IP",
+                                Some(&msg),
+                                resp.headers_mut(),
+                            );
+                            self.finish_policy_logging(&policy, &ctx, Some("EGR_SSRF_PRIVATE_IP"))
                                 .await;
-                            return Ok(text_response(
-                                StatusCode::FORBIDDEN,
-                                "anti-SSRF blocked private/metadata IP",
-                            ));
+                            return Ok(resp);
                         }
                     }
                 }
@@ -255,49 +547,141 @@ impl EgressServer {
             EgressEscaper::Deny { status, message } => {
                 ctx.audit_verdict = "BLOCK_ESCAPER_DENY".into();
                 ctx.response_status = Some(*status);
-                self.finish_policy_logging(&policy, &ctx, Some("escaper_deny"))
+                let mut resp = text_response(*status, message);
+                self.finalize_and_record(
+                    &ctx,
+                    &mut tstate,
+                    status.as_u16(),
+                    "EGR_ESCAPER_DENY",
+                    Some(message),
+                    resp.headers_mut(),
+                );
+                self.finish_policy_logging(&policy, &ctx, Some("EGR_ESCAPER_DENY"))
                     .await;
-                return Ok(text_response(*status, message));
+                return Ok(resp);
             }
         };
 
-        // 5. Dial via ferry-escaper
-        let upstream_stream = match policy
+        // 5. Dial via ferry-escaper (propagating multi-hop trace headers across ProxyChain CONNECT!)
+        let connect_meta = ConnectTraceMeta {
+            request_id: ctx.request_id.clone(),
+            traceparent: trace_ctx.format_traceparent(),
+            hop: trace_ctx.hop,
+            via: trace_ctx.next_via(&node_id),
+            xray: trace_ctx.xray,
+        };
+        let dial_t0 = tstate.timeline.begin();
+        let dial_outcome = match policy
             .escaper
-            .connect(&dst_host, dst_port, verified_addr)
+            .connect_with_trace(&dst_host, dst_port, verified_addr, Some(&connect_meta))
             .await
         {
-            Ok(s) => s,
-            Err(err) => {
-                ctx.response_status = Some(err.status_code());
-                self.finish_policy_logging(&policy, &ctx, Some("egress_dial_error"))
-                    .await;
-                return Ok(text_response(err.status_code(), &err.to_string()));
+            Ok(out) => {
+                tstate.parent_proxy_status = out.parent_proxy_status.clone();
+                tstate.parent_server_timing = out.parent_server_timing.clone();
+                let dialed = verified_addr
+                    .map(|a| a.to_string())
+                    .unwrap_or_else(|| format!("chain->{}", format_host_port(&dst_host, dst_port)));
+                tstate.dialed_addr = Some(dialed.clone());
+                tstate.timeline.end_stage(
+                    "escaper_dial",
+                    dial_t0,
+                    StageOutcome::Ok,
+                    Some(dialed),
+                );
+                out
+            }
+            Err(dial_err) => {
+                tstate.parent_proxy_status = dial_err.parent_proxy_status.clone();
+                tstate.parent_server_timing = dial_err.parent_server_timing.clone();
+                let msg = dial_err.error.to_string();
+                let rcode = if dial_err.parent_status.is_some() {
+                    "EGR_CHAIN_PARENT_REJECT"
+                } else if matches!(dial_err.error, ProxyError::UpstreamTimeout { .. }) {
+                    "EGR_DIAL_TIMEOUT"
+                } else {
+                    "EGR_DIAL_CONNECT_ERR"
+                };
+                // Preserve parent HTTP status when sensible (e.g. 403/407/508) or map via ProxyError
+                let sc = dial_err
+                    .parent_status
+                    .and_then(|c| StatusCode::from_u16(c).ok())
+                    .filter(|s| s.as_u16() >= 400)
+                    .unwrap_or_else(|| dial_err.error.status_code());
+                tstate.timeline.end_stage(
+                    "escaper_dial",
+                    dial_t0,
+                    StageOutcome::Error,
+                    Some(msg.clone()),
+                );
+                ctx.response_status = Some(sc);
+                let mut resp = text_response(sc, &msg);
+                self.finalize_and_record(
+                    &ctx,
+                    &mut tstate,
+                    sc.as_u16(),
+                    rcode,
+                    Some(&msg),
+                    resp.headers_mut(),
+                );
+                self.finish_policy_logging(&policy, &ctx, Some(rcode)).await;
+                return Ok(resp);
             }
         };
-        ctx.upstream_addr = Some(
-            verified_addr
-                .map(|a| a.to_string())
-                .unwrap_or_else(|| format!("{dst_host}:{dst_port}")),
-        );
+        let upstream_stream = dial_outcome.stream;
+        ctx.upstream_addr = tstate.dialed_addr.clone();
 
         // 6a. HTTPS CONNECT Tunnel
         if method == Method::CONNECT {
+            let mut resp = Response::builder()
+                .status(StatusCode::OK)
+                .body(full_body(Bytes::new()))
+                .unwrap();
+
+            // Attach X-Request-Id, and on X-Ray (or parent headers) attach Server-Timing & Proxy-Status on CONNECT 200!
+            attach_standard_headers(
+                resp.headers_mut(),
+                &node_id,
+                &ctx.request_id,
+                "OK",
+                200,
+                None,
+                &trace_ctx,
+                tstate.timeline.stages(),
+                tstate.timeline.total_ms(),
+                tstate.parent_proxy_status.as_deref(),
+                tstate.parent_server_timing.as_deref(),
+            );
+            let captured_resp_headers = resp.headers().clone();
+
             let srv_c = Arc::clone(&self);
             let pol_c = Arc::clone(&policy);
             ctx.response_status = Some(StatusCode::OK);
             tokio::spawn(async move {
+                let relay_t0 = tstate.timeline.begin();
                 match hyper::upgrade::on(req).await {
                     Ok(upgraded) => {
                         let mut client_io = TokioIo::new(upgraded);
                         let mut up_io = upstream_stream;
-                        if let Ok((from_client, from_server)) =
-                            tokio::io::copy_bidirectional(&mut client_io, &mut up_io).await
-                        {
-                            ctx.bytes_in = from_client;
-                            ctx.bytes_out = from_server;
-                        }
-                        // Ferry Audit Hook: Egress traffic departed via ferry-escaper -> record stats
+                        let close_reason =
+                            match tokio::io::copy_bidirectional(&mut client_io, &mut up_io).await {
+                                Ok((from_client, from_server)) => {
+                                    ctx.bytes_in = from_client;
+                                    ctx.bytes_out = from_server;
+                                    "eof_clean".to_string()
+                                }
+                                Err(e) => format!("io_error:{}", e.kind()),
+                            };
+                        tstate.close_reason = Some(close_reason.clone());
+                        tstate.timeline.end_stage(
+                            "tunnel_relay",
+                            relay_t0,
+                            StageOutcome::Ok,
+                            Some(format!(
+                                "tx={}B rx={}B close={}",
+                                ctx.bytes_in, ctx.bytes_out, close_reason
+                            )),
+                        );
                         srv_c.audit.load_full().record_egress_departure(
                             &ctx,
                             &pol_c.escaper_name,
@@ -305,6 +689,7 @@ impl EgressServer {
                             ctx.bytes_in,
                             ctx.bytes_out,
                         );
+                        srv_c.record_trace_snapshot(&ctx, &tstate, 200, "OK", None, &captured_resp_headers);
                         srv_c.finish_policy_logging(&pol_c, &ctx, None).await;
                     }
                     Err(e) => {
@@ -312,21 +697,35 @@ impl EgressServer {
                     }
                 }
             });
-            return Ok(Response::builder()
-                .status(StatusCode::OK)
-                .body(full_body(Bytes::new()))
-                .unwrap());
+            return Ok(resp);
         }
 
         // 6b. Plain HTTP Forward Proxy
+        let fwd_t0 = tstate.timeline.begin();
         let io = TokioIo::new(upstream_stream);
         let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
             Ok(pair) => pair,
             Err(e) => {
+                let msg = e.to_string();
+                tstate.timeline.end_stage(
+                    "http_forward",
+                    fwd_t0,
+                    StageOutcome::Error,
+                    Some(msg.clone()),
+                );
                 ctx.response_status = Some(StatusCode::BAD_GATEWAY);
-                self.finish_policy_logging(&policy, &ctx, Some("egress_http_handshake"))
+                let mut resp = text_response(StatusCode::BAD_GATEWAY, &msg);
+                self.finalize_and_record(
+                    &ctx,
+                    &mut tstate,
+                    502,
+                    "EGR_UPSTREAM_PROTOCOL",
+                    Some(&msg),
+                    resp.headers_mut(),
+                );
+                self.finish_policy_logging(&policy, &ctx, Some("EGR_UPSTREAM_PROTOCOL"))
                     .await;
-                return Ok(text_response(StatusCode::BAD_GATEWAY, &e.to_string()));
+                return Ok(resp);
             }
         };
         tokio::spawn(async move {
@@ -350,7 +749,12 @@ impl EgressServer {
             let lower = k.as_str().to_ascii_lowercase();
             if matches!(
                 lower.as_str(),
-                "proxy-authorization" | "proxy-connection" | "connection" | "keep-alive"
+                "proxy-authorization"
+                    | "proxy-connection"
+                    | "connection"
+                    | "keep-alive"
+                    | "x-ferry-hop"
+                    | "x-ferry-via"
             ) {
                 continue;
             }
@@ -364,11 +768,27 @@ impl EgressServer {
             };
             out_req = out_req.header(header::HOST, host_val);
         }
+        out_req = out_req
+            .header(HeaderName::from_static("x-request-id"), &ctx.request_id)
+            .header(
+                HeaderName::from_static("traceparent"),
+                trace_ctx.format_traceparent(),
+            )
+            .header(
+                HeaderName::from_static("x-ferry-hop"),
+                trace_ctx.hop.to_string(),
+            )
+            .header(
+                HeaderName::from_static("x-ferry-via"),
+                trace_ctx.next_via(&node_id),
+            );
+
         let built_req = out_req.body(Full::new(body_bytes)).unwrap();
 
         match sender.send_request(built_req).await {
             Ok(resp) => {
-                ctx.response_status = Some(resp.status());
+                let sc = resp.status();
+                ctx.response_status = Some(sc);
                 let (parts, body) = resp.into_parts();
                 let bytes = body
                     .collect()
@@ -376,7 +796,29 @@ impl EgressServer {
                     .map(|c| c.to_bytes())
                     .unwrap_or_default();
                 ctx.bytes_out = bytes.len() as u64;
-                // Ferry Audit Hook: Egress HTTP traffic departed via ferry-escaper -> record stats
+                tstate.timeline.end_stage(
+                    "http_forward",
+                    fwd_t0,
+                    StageOutcome::Ok,
+                    Some(format!("status={} bytes={}", sc.as_u16(), ctx.bytes_out)),
+                );
+
+                // Merge any upstream Proxy-Status / Server-Timing returned by a downstream HTTP hop
+                if tstate.parent_proxy_status.is_none() {
+                    tstate.parent_proxy_status = parts
+                        .headers
+                        .get("proxy-status")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                }
+                if tstate.parent_server_timing.is_none() {
+                    tstate.parent_server_timing = parts
+                        .headers
+                        .get("server-timing")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                }
+
                 self.audit.load_full().record_egress_departure(
                     &ctx,
                     &policy.escaper_name,
@@ -384,18 +826,138 @@ impl EgressServer {
                     ctx.bytes_in,
                     ctx.bytes_out,
                 );
-                self.finish_policy_logging(&policy, &ctx, None).await;
                 let mut rebuilt = Response::from_parts(parts, full_body(bytes));
                 rebuilt.headers_mut().remove(header::TRANSFER_ENCODING);
+                self.finalize_and_record(
+                    &ctx,
+                    &mut tstate,
+                    sc.as_u16(),
+                    "OK",
+                    None,
+                    rebuilt.headers_mut(),
+                );
+                self.finish_policy_logging(&policy, &ctx, None).await;
                 Ok(rebuilt)
             }
             Err(e) => {
+                let msg = e.to_string();
+                tstate.timeline.end_stage(
+                    "http_forward",
+                    fwd_t0,
+                    StageOutcome::Error,
+                    Some(msg.clone()),
+                );
                 ctx.response_status = Some(StatusCode::BAD_GATEWAY);
-                self.finish_policy_logging(&policy, &ctx, Some("egress_send_error"))
+                let mut resp = text_response(StatusCode::BAD_GATEWAY, &msg);
+                self.finalize_and_record(
+                    &ctx,
+                    &mut tstate,
+                    502,
+                    "EGR_UPSTREAM_PROTOCOL",
+                    Some(&msg),
+                    resp.headers_mut(),
+                );
+                self.finish_policy_logging(&policy, &ctx, Some("EGR_UPSTREAM_PROTOCOL"))
                     .await;
-                Ok(text_response(StatusCode::BAD_GATEWAY, &e.to_string()))
+                Ok(resp)
             }
         }
+    }
+
+    fn finalize_and_record(
+        &self,
+        ctx: &RequestContext,
+        tstate: &mut EgressTraceState,
+        status: u16,
+        reason_code: &str,
+        detail: Option<&str>,
+        resp_headers: &mut HeaderMap,
+    ) {
+        let total_ms = tstate.timeline.total_ms();
+        attach_standard_headers(
+            resp_headers,
+            &tstate.node_id,
+            &ctx.request_id,
+            reason_code,
+            status,
+            detail,
+            &tstate.trace_ctx,
+            tstate.timeline.stages(),
+            total_ms,
+            tstate.parent_proxy_status.as_deref(),
+            tstate.parent_server_timing.as_deref(),
+        );
+        self.record_trace_snapshot(ctx, tstate, status, reason_code, detail, resp_headers);
+    }
+
+    fn record_trace_snapshot(
+        &self,
+        ctx: &RequestContext,
+        tstate: &EgressTraceState,
+        status: u16,
+        reason_code: &str,
+        detail: Option<&str>,
+        resp_headers: &HeaderMap,
+    ) {
+        let total_ms = tstate.timeline.total_ms();
+        let triggers = self.recorder.should_record(
+            status,
+            total_ms,
+            reason_code,
+            tstate.trace_ctx.xray,
+            false,
+        );
+        if triggers.is_empty() {
+            return;
+        }
+        self.recorder.record(RequestTrace {
+            node_id: tstate.node_id.clone(),
+            request_id: ctx.request_id.clone(),
+            trace_id: tstate.trace_ctx.trace_id.clone(),
+            span_id: tstate.trace_ctx.span_id.clone(),
+            parent_span_id: tstate.trace_ctx.parent_span_id.clone(),
+            hop: tstate.trace_ctx.hop,
+            via: tstate.trace_ctx.via.clone(),
+            timestamp: RequestTrace::now_utc(),
+            direction: TrafficDirection::Egress,
+            listener: ctx.listener_name.clone(),
+            client_ip: ctx.client.real_ip.to_string(),
+            ip_source: format!("{:?}", ctx.client.ip_source).to_ascii_lowercase(),
+            geo: ctx.geo.clone(),
+            auth_user: ctx.auth_user.clone(),
+            auth_groups: ctx.auth_groups.clone(),
+            method: ctx.method.clone(),
+            scheme: ctx.scheme.clone(),
+            host: ctx.host.clone(),
+            path: ctx.path.clone(),
+            status,
+            total_ms,
+            bytes_in: ctx.bytes_in,
+            bytes_out: ctx.bytes_out,
+            reason_code: reason_code.to_string(),
+            reason_detail: detail.map(ToOwned::to_owned),
+            tags: ctx.tags.clone(),
+            trigger_reasons: triggers,
+            stages: tstate.timeline.stages().to_vec(),
+            match_trace: tstate.match_steps.clone(),
+            domain_detail: DomainTraceDetail::Egress {
+                policy: tstate.policy_name.clone(),
+                escaper: tstate.escaper_name.clone(),
+                escaper_kind: tstate.escaper_kind.clone(),
+                dst_host: tstate.dst_host.clone(),
+                dst_port: tstate.dst_port,
+                dns_resolved_ips: tstate.dns_resolved_ips.clone(),
+                ssrf_checked: tstate.ssrf_checked,
+                ssrf_blocked_ip: tstate.ssrf_blocked_ip.clone(),
+                dialed_addr: tstate.dialed_addr.clone(),
+                tunnel_mode: tstate.tunnel_mode,
+                close_reason: tstate.close_reason.clone(),
+                parent_proxy_status: tstate.parent_proxy_status.clone(),
+                parent_server_timing: tstate.parent_server_timing.clone(),
+            },
+            redacted_req_headers: redact_header_map(&ctx.request_headers),
+            redacted_resp_headers: redact_header_map(resp_headers),
+        });
     }
 
     fn record_egress(
@@ -438,6 +1000,46 @@ impl EgressServer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn attach_standard_headers(
+    headers: &mut HeaderMap,
+    node_id: &str,
+    request_id: &str,
+    reason_code: &str,
+    status: u16,
+    detail: Option<&str>,
+    trace_ctx: &TraceContext,
+    stages: &[StageSpan],
+    total_ms: f64,
+    parent_proxy_status: Option<&str>,
+    parent_server_timing: Option<&str>,
+) {
+    if let Ok(v) = HeaderValue::from_str(request_id) {
+        headers.insert(HeaderName::from_static("x-request-id"), v);
+    }
+    if status >= 400 || reason_code != "OK" || parent_proxy_status.is_some() || trace_ctx.xray {
+        let ps = format_proxy_status(node_id, reason_code, status, detail, parent_proxy_status);
+        if let Ok(v) = HeaderValue::from_str(&ps) {
+            headers.insert(HeaderName::from_static("proxy-status"), v);
+        }
+    }
+    if trace_ctx.xray || parent_server_timing.is_some() {
+        let st = format_server_timing(node_id, stages, total_ms, parent_server_timing);
+        if let Ok(v) = HeaderValue::from_str(&st) {
+            headers.insert(HeaderName::from_static("server-timing"), v);
+        }
+    }
+}
+
+fn classify_plugin_code(prefix: &str, category: &str, status: u16) -> &'static str {
+    match (prefix, category, status) {
+        (_, "ip_acl", _) => "EGR_IP_ACL_DENY",
+        (_, "rate_limit", _) | (_, _, 429) => "EGR_RATE_LIMITED",
+        (_, "waf", _) => "EGR_WAF_BLOCK",
+        _ => "EGR_PLUGIN_BLOCK",
+    }
+}
+
 fn verify_proxy_auth(ctx: &RequestContext, listener: &CompiledEgressListener) -> Option<String> {
     let hdr = ctx.header_str("proxy-authorization")?;
     let encoded = hdr.strip_prefix("Basic ")?;
@@ -468,7 +1070,6 @@ fn strip_ipv6_brackets(host: &str) -> String {
 
 fn parse_host_header(host_hdr: &str, default_port: u16) -> (String, u16) {
     let trimmed = host_hdr.trim();
-    // Bracketed IPv6: `[2606:4700:4700::1111]:8080` or `[2606:4700:4700::1111]`
     if let Some(rest) = trimmed.strip_prefix('[') {
         if let Some((v6, after)) = rest.split_once(']') {
             if let Some(port_str) = after.strip_prefix(':') {
@@ -479,11 +1080,9 @@ fn parse_host_header(host_hdr: &str, default_port: u16) -> (String, u16) {
             return (v6.to_string(), default_port);
         }
     }
-    // Unbracketed IPv6 literal without port
     if trimmed.matches(':').count() > 1 {
         return (trimmed.to_string(), default_port);
     }
-    // Domain or IPv4 with optional `:port`
     if let Some((h, p)) = trimmed.rsplit_once(':') {
         if let Ok(port) = p.parse::<u16>() {
             return (h.to_string(), port);
@@ -542,7 +1141,10 @@ mod tests {
     #[test]
     fn test_parse_host_header_ipv4_ipv6_and_domain() {
         assert_eq!(parse_host_header("ifconfig.io", 80), ("ifconfig.io".into(), 80));
-        assert_eq!(parse_host_header("ifconfig.io:8080", 80), ("ifconfig.io".into(), 8080));
+        assert_eq!(
+            parse_host_header("ifconfig.io:8080", 80),
+            ("ifconfig.io".into(), 8080)
+        );
         assert_eq!(parse_host_header("1.1.1.1", 80), ("1.1.1.1".into(), 80));
         assert_eq!(parse_host_header("1.1.1.1:443", 80), ("1.1.1.1".into(), 443));
         assert_eq!(
@@ -557,7 +1159,10 @@ mod tests {
             parse_host_header("2606:4700:4700::1111", 80),
             ("2606:4700:4700::1111".into(), 80)
         );
-        assert_eq!(format_host_port("2606:4700:4700::1111", 443), "[2606:4700:4700::1111]:443");
+        assert_eq!(
+            format_host_port("2606:4700:4700::1111", 443),
+            "[2606:4700:4700::1111]:443"
+        );
         assert_eq!(format_host_port("1.1.1.1", 80), "1.1.1.1:80");
     }
 }

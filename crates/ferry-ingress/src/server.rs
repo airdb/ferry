@@ -6,11 +6,16 @@ use ferry_cache::singleflight::CoalesceRole;
 use ferry_cache::CacheLookup;
 use ferry_core::{
     BufferingMode, ClientInfo, IpSource, MetricsStore, PluginAction, ProxyError, RequestContext,
-    SimpleResponse,
+    SimpleResponse, TrafficDirection,
+};
+use ferry_trace::{
+    convert_trace_steps, format_proxy_status, format_server_timing, redact_header_map,
+    DomainTraceDetail, FlightRecorder, MatchStepRecord, RequestTimeline, RequestTrace,
+    StageOutcome, TraceContext, UpstreamAttemptRecord, XRayVerifier, DEFAULT_MAX_HOPS,
 };
 use ferry_transport::{parse_proxy_protocol_v1, resolve_client_ip};
 use ferry_upstream::{Upstream, UpstreamPool};
-use http::{header, HeaderName, HeaderValue, Request, Response, StatusCode, Uri, Version};
+use http::{header, HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Uri, Version};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -33,8 +38,22 @@ pub struct IngressServer {
     snapshot: Arc<ArcSwap<CompiledIngressSnapshot>>,
     audit: Arc<ArcSwap<AuditEngine>>,
     metrics: Arc<MetricsStore>,
+    recorder: Arc<FlightRecorder>,
+    xray_verifier: XRayVerifier,
     hc_handles: Mutex<Vec<JoinHandle<()>>>,
     mirror_in_flight: Arc<AtomicUsize>,
+}
+
+struct IngressTraceState {
+    node_id: String,
+    trace_ctx: TraceContext,
+    timeline: RequestTimeline,
+    match_steps: Vec<MatchStepRecord>,
+    attempts: Vec<UpstreamAttemptRecord>,
+    mirrored_to: Option<String>,
+    fallback_used: bool,
+    upstream_proxy_status: Option<String>,
+    upstream_server_timing: Option<String>,
 }
 
 impl IngressServer {
@@ -43,10 +62,21 @@ impl IngressServer {
         audit: Arc<ArcSwap<AuditEngine>>,
         metrics: Arc<MetricsStore>,
     ) -> Arc<Self> {
+        Self::with_recorder(snapshot, audit, metrics, Arc::new(FlightRecorder::default()))
+    }
+
+    pub fn with_recorder(
+        snapshot: Arc<ArcSwap<CompiledIngressSnapshot>>,
+        audit: Arc<ArcSwap<AuditEngine>>,
+        metrics: Arc<MetricsStore>,
+        recorder: Arc<FlightRecorder>,
+    ) -> Arc<Self> {
         let srv = Arc::new(Self {
             snapshot,
             audit,
             metrics,
+            recorder,
+            xray_verifier: XRayVerifier::default(),
             hc_handles: Mutex::new(Vec::new()),
             mirror_in_flight: Arc::new(AtomicUsize::new(0)),
         });
@@ -165,6 +195,9 @@ impl IngressServer {
         req: Request<Incoming>,
     ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
         let snap = self.snapshot();
+        let node_id = snap.config.basic.name.clone();
+        let id_t0 = Instant::now();
+
         let method = req.method().to_string();
         let proto = match req.version() {
             Version::HTTP_10 => "HTTP/1.0",
@@ -210,8 +243,13 @@ impl IngressServer {
             headers,
         );
         ctx.tenant_id = tenant.id.clone();
+        let trace_ctx = TraceContext::from_headers_verified(
+            &ctx.request_headers,
+            Some(ctx.client.real_ip),
+            Some(&self.xray_verifier),
+        );
 
-        // Populate Geo (by CIDR or trusted edge country header) & trusted identity headers (by user / group)
+        // Populate Geo & trusted identity headers
         let is_trusted_peer = tenant.trusted_proxies.contains(ctx.client.remote_addr.ip());
         ctx.geo = snap
             .geo_resolver
@@ -233,13 +271,100 @@ impl IngressServer {
             }
         }
 
+        let mut timeline = RequestTimeline::new(ctx.start_time);
+        timeline.end_stage(
+            "client_identity",
+            id_t0,
+            StageOutcome::Ok,
+            Some(format!(
+                "ip={} src={:?} country={}",
+                ctx.client.real_ip,
+                ctx.client.ip_source,
+                ctx.geo.country.as_deref().unwrap_or("-")
+            )),
+        );
+
+        let mut tstate = IngressTraceState {
+            node_id: node_id.clone(),
+            trace_ctx: trace_ctx.clone(),
+            timeline,
+            match_steps: Vec::new(),
+            attempts: Vec::new(),
+            mirrored_to: None,
+            fallback_used: false,
+            upstream_proxy_status: None,
+            upstream_server_timing: None,
+        };
+
+        // Multi-hop loop check (`X-Ferry-Via` / `X-Ferry-Hop`)
+        if let Some(loop_err) = trace_ctx.check_loop(&node_id, DEFAULT_MAX_HOPS) {
+            ctx.audit_verdict = "BLOCK_PROXY_LOOP".into();
+            ctx.response_status = Some(StatusCode::LOOP_DETECTED);
+            let mut resp = simple_to_hyper(SimpleResponse::new(
+                StatusCode::LOOP_DETECTED,
+                loop_err.clone(),
+            ));
+            self.finalize_and_record(
+                &ctx,
+                &mut tstate,
+                508,
+                "ING_PROXY_LOOP",
+                Some(&loop_err),
+                resp.headers_mut(),
+            );
+            self.metrics.record_request(
+                &ctx.request_id,
+                &ctx.tenant_id,
+                "-",
+                &ctx.client.real_ip.to_string(),
+                &ctx.method,
+                &ctx.host,
+                &ctx.path,
+                508,
+                ctx.elapsed_ms(),
+                ctx.bytes_in,
+                0,
+                Some("ING_PROXY_LOOP"),
+            );
+            return Ok(resp);
+        }
+
         // Stage 2 & 3: Route & Condition DSL matching
-        let Some(route) = snap.match_route(&listener_name, &ctx) else {
+        let route_t0 = tstate.timeline.begin();
+        let matched_opt = if trace_ctx.xray {
+            let (r, steps) = snap.match_route_with_trace(&listener_name, &ctx);
+            tstate.match_steps = convert_trace_steps(&steps);
+            r
+        } else {
+            snap.match_route(&listener_name, &ctx)
+        };
+
+        let Some(route) = matched_opt else {
+            if !trace_ctx.xray {
+                let (_, steps) = snap.match_route_with_trace(&listener_name, &ctx);
+                tstate.match_steps = convert_trace_steps(&steps);
+            }
             let err = ProxyError::NoRoute {
                 host: ctx.host.clone(),
                 path: ctx.path.clone(),
             };
-            let resp = simple_to_hyper(SimpleResponse::new(err.status_code(), err.to_string()));
+            let msg = err.to_string();
+            tstate.timeline.end_stage(
+                "route_match",
+                route_t0,
+                StageOutcome::ShortCircuit,
+                Some(msg.clone()),
+            );
+            ctx.response_status = Some(err.status_code());
+            let mut resp = simple_to_hyper(SimpleResponse::new(err.status_code(), msg.clone()));
+            self.finalize_and_record(
+                &ctx,
+                &mut tstate,
+                404,
+                "ING_NO_ROUTE",
+                Some(&msg),
+                resp.headers_mut(),
+            );
             self.metrics.record_request(
                 &ctx.request_id,
                 &ctx.tenant_id,
@@ -252,11 +377,17 @@ impl IngressServer {
                 ctx.elapsed_ms(),
                 ctx.bytes_in,
                 0,
-                None,
+                Some("ING_NO_ROUTE"),
             );
             return Ok(resp);
         };
 
+        tstate.timeline.end_stage(
+            "route_match",
+            route_t0,
+            StageOutcome::Ok,
+            Some(format!("{} -> {}", route.name, route.upstream_name)),
+        );
         ctx.route_name = Some(route.name.clone());
         ctx.escaper_name = Some(route.upstream_name.clone());
         ctx.buffering = route.buffering;
@@ -266,8 +397,14 @@ impl IngressServer {
             if !plugin.matches(&ctx) {
                 continue;
             }
+            let pt0 = tstate.timeline.begin();
+            let stage_name = format!("plugin:{}", plugin.name());
             match plugin.on_request_filter(&mut ctx).await {
-                Ok(PluginAction::Continue) => {}
+                Ok(PluginAction::Continue) => {
+                    tstate
+                        .timeline
+                        .end_stage(stage_name, pt0, StageOutcome::Ok, None);
+                }
                 Ok(PluginAction::ShortCircuit(mut sresp)) => {
                     ctx.short_circuit_plugin = Some(plugin.name().to_string());
                     ctx.response_status = Some(sresp.status);
@@ -283,16 +420,57 @@ impl IngressServer {
                     if is_honeypot {
                         self.metrics.inc_honeypot_hit();
                     }
-                    let blocked = if is_honeypot || sresp.status.as_u16() >= 400 {
+                    let sc = sresp.status.as_u16();
+                    let rcode = if is_honeypot {
+                        "ING_HONEYPOT_TRAPPED"
+                    } else if sc >= 400 {
+                        classify_ingress_plugin_code(plugin.category(), sc, &ctx.audit_verdict)
+                    } else {
+                        "OK"
+                    };
+                    tstate.timeline.end_stage(
+                        stage_name,
+                        pt0,
+                        StageOutcome::ShortCircuit,
+                        Some(format!("status={sc} code={rcode}")),
+                    );
+                    let mut resp = simple_to_hyper(sresp);
+                    // IMPORTANT: do NOT leak Proxy-Status on deception honeypot responses unless X-Ray is explicitly active!
+                    if !is_honeypot || trace_ctx.xray {
+                        self.finalize_and_record(
+                            &ctx,
+                            &mut tstate,
+                            sc,
+                            rcode,
+                            Some(&ctx.audit_verdict),
+                            resp.headers_mut(),
+                        );
+                    } else {
+                        self.record_trace_snapshot(
+                            &ctx,
+                            &tstate,
+                            sc,
+                            rcode,
+                            Some(&ctx.audit_verdict),
+                            resp.headers(),
+                        );
+                    }
+                    let blocked = if is_honeypot || sc >= 400 {
                         Some(ctx.audit_verdict.as_str())
                     } else {
                         None
                     };
                     self.finish_logging(&route, &ctx, blocked).await;
-                    return Ok(simple_to_hyper(sresp));
+                    return Ok(resp);
                 }
                 Err(err) => {
-                    let resp = self.handle_error(&route, &mut ctx, err).await;
+                    tstate.timeline.end_stage(
+                        stage_name,
+                        pt0,
+                        StageOutcome::Error,
+                        Some(err.to_string()),
+                    );
+                    let resp = self.handle_error(&route, &mut ctx, &mut tstate, err).await;
                     return Ok(resp);
                 }
             }
@@ -303,15 +481,32 @@ impl IngressServer {
         let mut _coalesce_guard = None;
         if let Some((ccfg, cache_store)) = &route.cache {
             if matches!(ctx.method.as_str(), "GET" | "HEAD") {
+                let ct0 = tstate.timeline.begin();
                 let ckey = format!("{}:{}:{}", ctx.method, ctx.host, ctx.full_uri_path());
                 match cache_store.get(&ckey) {
                     CacheLookup::Hit(entry) => {
                         ctx.cache_status = "HIT".into();
-                        return Ok(self.serve_cached(&route, &mut ctx, entry, "HIT").await);
+                        tstate.timeline.end_stage(
+                            "cache_lookup",
+                            ct0,
+                            StageOutcome::ShortCircuit,
+                            Some("HIT".into()),
+                        );
+                        return Ok(self
+                            .serve_cached(&route, &mut ctx, &mut tstate, entry, "HIT")
+                            .await);
                     }
                     CacheLookup::Stale(entry) => {
                         ctx.cache_status = "STALE".into();
-                        return Ok(self.serve_cached(&route, &mut ctx, entry, "STALE").await);
+                        tstate.timeline.end_stage(
+                            "cache_lookup",
+                            ct0,
+                            StageOutcome::ShortCircuit,
+                            Some("STALE".into()),
+                        );
+                        return Ok(self
+                            .serve_cached(&route, &mut ctx, &mut tstate, entry, "STALE")
+                            .await);
                     }
                     CacheLookup::Miss => {
                         if ccfg.coalesce {
@@ -327,14 +522,32 @@ impl IngressServer {
                                     .await;
                                     if let CacheLookup::Hit(entry) = cache_store.get(&ckey) {
                                         ctx.cache_status = "HIT".into();
+                                        tstate.timeline.end_stage(
+                                            "cache_lookup",
+                                            ct0,
+                                            StageOutcome::ShortCircuit,
+                                            Some("COALESCED_HIT".into()),
+                                        );
                                         return Ok(self
-                                            .serve_cached(&route, &mut ctx, entry, "HIT")
+                                            .serve_cached(
+                                                &route,
+                                                &mut ctx,
+                                                &mut tstate,
+                                                entry,
+                                                "HIT",
+                                            )
                                             .await);
                                     }
                                 }
                             }
                         }
                         ctx.cache_status = "MISS".into();
+                        tstate.timeline.end_stage(
+                            "cache_lookup",
+                            ct0,
+                            StageOutcome::Ok,
+                            Some("MISS".into()),
+                        );
                         cache_key_opt = Some(ckey);
                     }
                 }
@@ -348,10 +561,20 @@ impl IngressServer {
             }
             if let Ok(PluginAction::ShortCircuit(sresp)) = plugin.on_upstream_request(&mut ctx).await
             {
+                let sc = sresp.status.as_u16();
                 ctx.response_status = Some(sresp.status);
                 ctx.bytes_out = sresp.body.len() as u64;
+                let mut resp = simple_to_hyper(sresp);
+                self.finalize_and_record(
+                    &ctx,
+                    &mut tstate,
+                    sc,
+                    "ING_PLUGIN_SHORTCIRCUIT",
+                    Some(plugin.name()),
+                    resp.headers_mut(),
+                );
                 self.finish_logging(&route, &ctx, Some(plugin.name())).await;
-                return Ok(simple_to_hyper(sresp));
+                return Ok(resp);
             }
         }
 
@@ -362,6 +585,7 @@ impl IngressServer {
                 body,
                 content_type,
             } => {
+                let ut0 = tstate.timeline.begin();
                 let mut sresp = Upstream::direct_response_value(*status, body.clone(), content_type);
                 ctx.response_status = Some(sresp.status);
                 ctx.response_headers = sresp.headers.clone();
@@ -372,10 +596,20 @@ impl IngressServer {
                 }
                 sresp.headers = ctx.response_headers.clone();
                 ctx.bytes_out = sresp.body.len() as u64;
+                tstate.timeline.end_stage(
+                    "direct_response",
+                    ut0,
+                    StageOutcome::Ok,
+                    Some(format!("status={}", sresp.status.as_u16())),
+                );
+                let sc = sresp.status.as_u16();
+                let mut resp = simple_to_hyper(sresp);
+                self.finalize_and_record(&ctx, &mut tstate, sc, "OK", None, resp.headers_mut());
                 self.finish_logging(&route, &ctx, None).await;
-                simple_to_hyper(sresp)
+                resp
             }
             Upstream::StaticFs(fs) => {
+                let ut0 = tstate.timeline.begin();
                 let mut sresp = fs.serve(&ctx).await;
                 ctx.response_status = Some(sresp.status);
                 ctx.response_headers = sresp.headers.clone();
@@ -386,31 +620,68 @@ impl IngressServer {
                 }
                 sresp.headers = ctx.response_headers.clone();
                 ctx.bytes_out = sresp.body.len() as u64;
+                tstate.timeline.end_stage(
+                    "static_fs",
+                    ut0,
+                    StageOutcome::Ok,
+                    Some(format!("status={}", sresp.status.as_u16())),
+                );
+                let sc = sresp.status.as_u16();
+                let mut resp = simple_to_hyper(sresp);
+                self.finalize_and_record(&ctx, &mut tstate, sc, "OK", None, resp.headers_mut());
                 self.finish_logging(&route, &ctx, None).await;
-                simple_to_hyper(sresp)
+                resp
             }
             Upstream::Pool(pool) => {
                 let req_body_bytes = match req.into_body().collect().await {
                     Ok(c) => c.to_bytes(),
                     Err(e) => {
                         let err = ProxyError::BadRequest(format!("read request body failed: {e}"));
-                        return Ok(self.handle_error(&route, &mut ctx, err).await);
+                        return Ok(self.handle_error(&route, &mut ctx, &mut tstate, err).await);
                     }
                 };
                 ctx.bytes_in = req_body_bytes.len() as u64;
 
                 // Ferry Audit Hook: Ingress traffic entering Upstream::Pool is audited immediately
+                let at0 = tstate.timeline.begin();
                 let audit_engine = self.audit.load_full();
                 if let AuditDecision::Block(sresp) = audit_engine
                     .audit_ingress_upstream(&ctx, &route.upstream_name, Some(&req_body_bytes))
                     .await
                 {
+                    let sc = sresp.status.as_u16();
+                    let rcode = if sc == 503 {
+                        "ING_AUDIT_ICAP_FAIL_CLOSED"
+                    } else {
+                        "ING_AUDIT_ICAP_BLOCK"
+                    };
+                    tstate.timeline.end_stage(
+                        "audit_upstream",
+                        at0,
+                        StageOutcome::ShortCircuit,
+                        Some(rcode.into()),
+                    );
                     ctx.audit_verdict = "AUDIT_BLOCK".into();
                     ctx.response_status = Some(sresp.status);
                     ctx.bytes_out = sresp.body.len() as u64;
-                    self.finish_logging(&route, &ctx, Some("ferry_audit")).await;
-                    return Ok(simple_to_hyper(sresp));
+                    let mut resp = simple_to_hyper(sresp);
+                    self.finalize_and_record(
+                        &ctx,
+                        &mut tstate,
+                        sc,
+                        rcode,
+                        Some("blocked by ferry-audit"),
+                        resp.headers_mut(),
+                    );
+                    self.finish_logging(&route, &ctx, Some(rcode)).await;
+                    return Ok(resp);
                 }
+                tstate.timeline.end_stage(
+                    "audit_upstream",
+                    at0,
+                    StageOutcome::Ok,
+                    Some("ALLOW".into()),
+                );
 
                 // Optional async fire-and-forget Traffic Mirror
                 if let Some((mcfg, Upstream::Pool(mirror_pool))) = &route.mirror {
@@ -421,13 +692,16 @@ impl IngressServer {
                         if current < mcfg.max_in_flight {
                             self.mirror_in_flight.fetch_add(1, Ordering::Relaxed);
                             self.metrics.inc_mirrored();
+                            tstate.mirrored_to = Some(mcfg.upstream.clone());
                             let counter = Arc::clone(&self.mirror_in_flight);
                             let mpool = Arc::clone(mirror_pool);
                             let mctx = ctx.clone();
                             let mbody = req_body_bytes.clone();
                             let mtimeouts = snap.timeouts.clone();
+                            let mtc = trace_ctx.clone();
+                            let mnid = node_id.clone();
                             tokio::spawn(async move {
-                                let _ = forward_once(&mpool, &mctx, mbody, &mtimeouts, &[]).await;
+                                let _ = forward_once(&mpool, &mctx, mbody, &mtimeouts, &[], &mtc, &mnid).await;
                                 counter.fetch_sub(1, Ordering::Relaxed);
                             });
                         } else {
@@ -441,24 +715,67 @@ impl IngressServer {
                 let mut attempt = 0u32;
                 loop {
                     attempt += 1;
+                    let att_t0 = tstate.timeline.begin();
                     match forward_once(
                         pool,
                         &ctx,
                         req_body_bytes.clone(),
                         &snap.timeouts,
                         &tried_addrs,
+                        &trace_ctx,
+                        &node_id,
                     )
                     .await
                     {
                         Ok((mut resp, peer_addr, subcluster, ttfb_ms)) => {
                             let status_u16 = resp.status().as_u16();
+                            let att_dur = att_t0.elapsed().as_secs_f64() * 1000.0;
                             if pool.should_retry_status(status_u16)
                                 && pool.can_retry(&ctx.method, attempt)
                             {
+                                tstate.attempts.push(UpstreamAttemptRecord {
+                                    attempt,
+                                    target: peer_addr.clone(),
+                                    subcluster: Some(subcluster.clone()),
+                                    duration_ms: (att_dur * 1000.0).round() / 1000.0,
+                                    outcome: format!("retry_on_http_{status_u16}"),
+                                });
+                                tstate.timeline.end_stage(
+                                    format!("upstream_attempt#{attempt}"),
+                                    att_t0,
+                                    StageOutcome::Retried,
+                                    Some(format!("{peer_addr} ({subcluster}) -> {status_u16}")),
+                                );
                                 tried_addrs.push(peer_addr);
                                 ctx.retries += 1;
                                 continue;
                             }
+
+                            tstate.attempts.push(UpstreamAttemptRecord {
+                                attempt,
+                                target: peer_addr.clone(),
+                                subcluster: Some(subcluster.clone()),
+                                duration_ms: (att_dur * 1000.0).round() / 1000.0,
+                                outcome: format!("http_{status_u16}"),
+                            });
+                            tstate.timeline.end_stage(
+                                "upstream_ttfb",
+                                att_t0,
+                                StageOutcome::Ok,
+                                Some(format!("{peer_addr} ({subcluster}) -> {status_u16}")),
+                            );
+
+                            // Capture any downstream hop Proxy-Status / Server-Timing before overriding!
+                            tstate.upstream_proxy_status = resp
+                                .headers()
+                                .get("proxy-status")
+                                .and_then(|v| v.to_str().ok())
+                                .map(ToOwned::to_owned);
+                            tstate.upstream_server_timing = resp
+                                .headers()
+                                .get("server-timing")
+                                .and_then(|v| v.to_str().ok())
+                                .map(ToOwned::to_owned);
 
                             ctx.upstream_addr = Some(peer_addr);
                             ctx.upstream_subcluster = Some(subcluster);
@@ -475,10 +792,19 @@ impl IngressServer {
 
                             let out_resp = match ctx.buffering {
                                 BufferingMode::Streaming => {
+                                    self.finalize_and_record(
+                                        &ctx,
+                                        &mut tstate,
+                                        status_u16,
+                                        "OK",
+                                        None,
+                                        resp.headers_mut(),
+                                    );
                                     self.finish_logging(&route, &ctx, None).await;
                                     resp.map(|b| b.boxed())
                                 }
                                 BufferingMode::Buffered => {
+                                    let xfer_t0 = tstate.timeline.begin();
                                     let (parts, body) = resp.into_parts();
                                     let bytes = match body.collect().await {
                                         Ok(c) => c.to_bytes(),
@@ -490,11 +816,19 @@ impl IngressServer {
                                                     .unwrap_or_default(),
                                                 detail: e.to_string(),
                                             };
-                                            return Ok(self.handle_error(&route, &mut ctx, err).await);
+                                            return Ok(self
+                                                .handle_error(&route, &mut ctx, &mut tstate, err)
+                                                .await);
                                         }
                                     };
                                     ctx.bytes_out = bytes.len() as u64;
-                                    // Store eligible 200 OK responses into multi-tier cache
+                                    tstate.timeline.end_stage(
+                                        "response_transfer",
+                                        xfer_t0,
+                                        StageOutcome::Ok,
+                                        Some(format!("bytes={}", ctx.bytes_out)),
+                                    );
+
                                     if let (Some(ckey), Some((ccfg, cache_store))) =
                                         (&cache_key_opt, &route.cache)
                                     {
@@ -502,7 +836,8 @@ impl IngressServer {
                                             let mut hdr_map = std::collections::BTreeMap::new();
                                             for (k, v) in &parts.headers {
                                                 if let Ok(vs) = v.to_str() {
-                                                    hdr_map.insert(k.as_str().to_string(), vs.to_string());
+                                                    hdr_map
+                                                        .insert(k.as_str().to_string(), vs.to_string());
                                                 }
                                             }
                                             cache_store.put(
@@ -515,9 +850,7 @@ impl IngressServer {
                                             );
                                         }
                                     }
-                                    self.finish_logging(&route, &ctx, None).await;
-                                    let mut rebuilt =
-                                        Response::from_parts(parts, full_body(bytes));
+                                    let mut rebuilt = Response::from_parts(parts, full_body(bytes));
                                     rebuilt.headers_mut().remove(header::TRANSFER_ENCODING);
                                     if cache_key_opt.is_some() {
                                         rebuilt.headers_mut().insert(
@@ -525,25 +858,64 @@ impl IngressServer {
                                             HeaderValue::from_static("MISS"),
                                         );
                                     }
+                                    self.finalize_and_record(
+                                        &ctx,
+                                        &mut tstate,
+                                        status_u16,
+                                        "OK",
+                                        None,
+                                        rebuilt.headers_mut(),
+                                    );
+                                    self.finish_logging(&route, &ctx, None).await;
                                     rebuilt
                                 }
                             };
                             break out_resp;
                         }
                         Err((err, failed_addr)) => {
+                            let att_dur = att_t0.elapsed().as_secs_f64() * 1000.0;
+                            let target_label = failed_addr
+                                .clone()
+                                .unwrap_or_else(|| route.upstream_name.clone());
+                            tstate.attempts.push(UpstreamAttemptRecord {
+                                attempt,
+                                target: target_label.clone(),
+                                subcluster: None,
+                                duration_ms: (att_dur * 1000.0).round() / 1000.0,
+                                outcome: err.to_string(),
+                            });
+
                             if matches!(err, ProxyError::Blackhole(_)) {
                                 self.metrics.inc_blackholed();
                                 ctx.audit_verdict = "SHED_BLACKHOLE".into();
-                                break self.handle_error(&route, &mut ctx, err).await;
+                                tstate.timeline.end_stage(
+                                    "upstream_pick",
+                                    att_t0,
+                                    StageOutcome::ShortCircuit,
+                                    Some("BLACKHOLE".into()),
+                                );
+                                break self.handle_error(&route, &mut ctx, &mut tstate, err).await;
                             }
                             if let Some(addr) = failed_addr {
                                 tried_addrs.push(addr);
                             }
                             if err.is_retryable() && pool.can_retry(&ctx.method, attempt) {
+                                tstate.timeline.end_stage(
+                                    format!("upstream_attempt#{attempt}"),
+                                    att_t0,
+                                    StageOutcome::Retried,
+                                    Some(err.to_string()),
+                                );
                                 ctx.retries += 1;
                                 continue;
                             }
-                            break self.handle_error(&route, &mut ctx, err).await;
+                            tstate.timeline.end_stage(
+                                format!("upstream_attempt#{attempt}"),
+                                att_t0,
+                                StageOutcome::Error,
+                                Some(err.to_string()),
+                            );
+                            break self.handle_error(&route, &mut ctx, &mut tstate, err).await;
                         }
                     }
                 }
@@ -557,6 +929,7 @@ impl IngressServer {
         &self,
         route: &CompiledRoute,
         ctx: &mut RequestContext,
+        tstate: &mut IngressTraceState,
         entry: ferry_cache::CacheEntry,
         cache_tag: &'static str,
     ) -> Response<ProxyBody> {
@@ -584,25 +957,35 @@ impl IngressServer {
         }
         sresp.headers = ctx.response_headers.clone();
         ctx.bytes_out = sresp.body.len() as u64;
+        let sc = sresp.status.as_u16();
+        let mut resp = simple_to_hyper(sresp);
+        self.finalize_and_record(ctx, tstate, sc, "OK", None, resp.headers_mut());
         self.finish_logging(route, ctx, None).await;
-        simple_to_hyper(sresp)
+        resp
     }
 
     async fn handle_error(
         &self,
         route: &CompiledRoute,
         ctx: &mut RequestContext,
+        tstate: &mut IngressTraceState,
         err: ProxyError,
     ) -> Response<ProxyBody> {
+        let rcode = classify_proxy_error(&err);
+        let msg = err.to_string();
         for p in &route.plugins {
             if let Some(sresp) = p.on_error(ctx, &err).await {
+                let sc = sresp.status.as_u16();
                 ctx.response_status = Some(sresp.status);
                 ctx.bytes_out = sresp.body.len() as u64;
-                self.finish_logging(route, ctx, Some(&err.to_string())).await;
-                return simple_to_hyper(sresp);
+                let mut resp = simple_to_hyper(sresp);
+                self.finalize_and_record(ctx, tstate, sc, rcode, Some(&msg), resp.headers_mut());
+                self.finish_logging(route, ctx, Some(rcode)).await;
+                return resp;
             }
         }
         let sresp = if let Some(fb) = &route.fallback {
+            tstate.fallback_used = true;
             let status = StatusCode::from_u16(fb.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
             let mut r = SimpleResponse::new(status, fb.body.clone());
             if let Some(ct) = &fb.content_type {
@@ -612,12 +995,126 @@ impl IngressServer {
             }
             r
         } else {
-            SimpleResponse::new(err.status_code(), err.to_string())
+            SimpleResponse::new(err.status_code(), msg.clone())
         };
+        let sc = sresp.status.as_u16();
         ctx.response_status = Some(sresp.status);
         ctx.bytes_out = sresp.body.len() as u64;
-        self.finish_logging(route, ctx, Some(&err.to_string())).await;
-        simple_to_hyper(sresp)
+        let mut resp = simple_to_hyper(sresp);
+        self.finalize_and_record(ctx, tstate, sc, rcode, Some(&msg), resp.headers_mut());
+        self.finish_logging(route, ctx, Some(rcode)).await;
+        resp
+    }
+
+    fn finalize_and_record(
+        &self,
+        ctx: &RequestContext,
+        tstate: &mut IngressTraceState,
+        status: u16,
+        reason_code: &str,
+        detail: Option<&str>,
+        resp_headers: &mut HeaderMap,
+    ) {
+        let total_ms = tstate.timeline.total_ms();
+        if let Ok(v) = HeaderValue::from_str(&ctx.request_id) {
+            resp_headers.insert(HeaderName::from_static("x-request-id"), v);
+        }
+        if status >= 400
+            || reason_code != "OK"
+            || tstate.upstream_proxy_status.is_some()
+            || tstate.trace_ctx.xray
+        {
+            let ps = format_proxy_status(
+                &tstate.node_id,
+                reason_code,
+                status,
+                detail,
+                tstate.upstream_proxy_status.as_deref(),
+            );
+            if let Ok(v) = HeaderValue::from_str(&ps) {
+                resp_headers.insert(HeaderName::from_static("proxy-status"), v);
+            }
+        }
+        if tstate.trace_ctx.xray || tstate.upstream_server_timing.is_some() {
+            let st = format_server_timing(
+                &tstate.node_id,
+                tstate.timeline.stages(),
+                total_ms,
+                tstate.upstream_server_timing.as_deref(),
+            );
+            if let Ok(v) = HeaderValue::from_str(&st) {
+                resp_headers.insert(HeaderName::from_static("server-timing"), v);
+            }
+        }
+        self.record_trace_snapshot(ctx, tstate, status, reason_code, detail, resp_headers);
+    }
+
+    fn record_trace_snapshot(
+        &self,
+        ctx: &RequestContext,
+        tstate: &IngressTraceState,
+        status: u16,
+        reason_code: &str,
+        detail: Option<&str>,
+        resp_headers: &HeaderMap,
+    ) {
+        let total_ms = tstate.timeline.total_ms();
+        let has_retry_or_fb = ctx.retries > 0 || tstate.fallback_used;
+        let triggers = self.recorder.should_record(
+            status,
+            total_ms,
+            reason_code,
+            tstate.trace_ctx.xray,
+            has_retry_or_fb,
+        );
+        if triggers.is_empty() {
+            return;
+        }
+        self.recorder.record(RequestTrace {
+            node_id: tstate.node_id.clone(),
+            request_id: ctx.request_id.clone(),
+            trace_id: tstate.trace_ctx.trace_id.clone(),
+            span_id: tstate.trace_ctx.span_id.clone(),
+            parent_span_id: tstate.trace_ctx.parent_span_id.clone(),
+            hop: tstate.trace_ctx.hop,
+            via: tstate.trace_ctx.via.clone(),
+            timestamp: RequestTrace::now_utc(),
+            direction: TrafficDirection::Ingress,
+            listener: ctx.listener_name.clone(),
+            client_ip: ctx.client.real_ip.to_string(),
+            ip_source: format!("{:?}", ctx.client.ip_source).to_ascii_lowercase(),
+            geo: ctx.geo.clone(),
+            auth_user: ctx.auth_user.clone(),
+            auth_groups: ctx.auth_groups.clone(),
+            method: ctx.method.clone(),
+            scheme: ctx.scheme.clone(),
+            host: ctx.host.clone(),
+            path: ctx.path.clone(),
+            status,
+            total_ms,
+            bytes_in: ctx.bytes_in,
+            bytes_out: ctx.bytes_out,
+            reason_code: reason_code.to_string(),
+            reason_detail: detail.map(ToOwned::to_owned),
+            tags: ctx.tags.clone(),
+            trigger_reasons: triggers,
+            stages: tstate.timeline.stages().to_vec(),
+            match_trace: tstate.match_steps.clone(),
+            domain_detail: DomainTraceDetail::Ingress {
+                tenant: ctx.tenant_id.clone(),
+                route: ctx.route_name.clone(),
+                upstream: ctx.escaper_name.clone(),
+                subcluster: ctx.upstream_subcluster.clone(),
+                buffering: format!("{:?}", ctx.buffering).to_ascii_lowercase(),
+                cache_status: ctx.cache_status.clone(),
+                audit_verdict: ctx.audit_verdict.clone(),
+                attempts: tstate.attempts.clone(),
+                mirrored_to: tstate.mirrored_to.clone(),
+                fallback_used: tstate.fallback_used,
+            },
+            redacted_req_headers: redact_header_map(&ctx.request_headers),
+            redacted_resp_headers: redact_header_map(resp_headers),
+        });
     }
 
     async fn finish_logging(
@@ -649,12 +1146,47 @@ impl IngressServer {
     }
 }
 
+fn classify_ingress_plugin_code(category: &str, status: u16, verdict: &str) -> &'static str {
+    match category {
+        "ip_acl" => "ING_IP_ACL_DENY",
+        "auth" => "ING_AUTH_FAILED",
+        "rate_limit" => "ING_RATE_LIMITED",
+        "waf" => {
+            if verdict.contains("CHALLENGE") || status == 429 {
+                "ING_WAF_CHALLENGE"
+            } else {
+                "ING_WAF_BLOCK"
+            }
+        }
+        "honeypot" => "ING_HONEYPOT_TRAPPED",
+        _ => "ING_PLUGIN_SHORTCIRCUIT",
+    }
+}
+
+fn classify_proxy_error(err: &ProxyError) -> &'static str {
+    match err {
+        ProxyError::NoRoute { .. } => "ING_NO_ROUTE",
+        ProxyError::Blackhole(_) => "ING_UPSTREAM_BLACKHOLE",
+        ProxyError::NoHealthyUpstream(_) => "ING_UPSTREAM_NO_HEALTHY",
+        ProxyError::UpstreamConnect { .. } => "ING_UPSTREAM_CONNECT_ERR",
+        ProxyError::UpstreamTimeout { .. } => "ING_UPSTREAM_TIMEOUT",
+        ProxyError::UpstreamProtocol { .. } => "ING_UPSTREAM_PROTOCOL",
+        ProxyError::RateLimited(_) => "ING_RATE_LIMITED",
+        ProxyError::Forbidden(_) => "ING_IP_ACL_DENY",
+        ProxyError::Unauthorized(_) => "ING_AUTH_FAILED",
+        ProxyError::BadRequest(_) => "ING_BAD_REQUEST",
+        _ => "ING_INTERNAL_ERR",
+    }
+}
+
 async fn forward_once(
     pool: &UpstreamPool,
     ctx: &RequestContext,
     body: Bytes,
     timeouts: &ferry_config::TimeoutConfig,
     exclude: &[String],
+    trace_ctx: &TraceContext,
+    node_id: &str,
 ) -> Result<(Response<Incoming>, String, String, u64), (ProxyError, Option<String>)> {
     let peer = pool.select_peer(ctx, exclude).map_err(|e| (e, None))?;
     let target_addr = peer.addr().to_string();
@@ -712,7 +1244,13 @@ async fn forward_once(
 
     let mut req_builder = Request::builder().method(ctx.method.as_str()).uri(uri);
     for (k, v) in &ctx.request_headers {
-        if is_hop_by_hop(k.as_str()) {
+        let lower = k.as_str().to_ascii_lowercase();
+        if is_hop_by_hop(&lower)
+            || matches!(
+                lower.as_str(),
+                "x-request-id" | "traceparent" | "x-ferry-hop" | "x-ferry-via"
+            )
+        {
             continue;
         }
         req_builder = req_builder.header(k, v);
@@ -720,6 +1258,18 @@ async fn forward_once(
 
     req_builder = req_builder
         .header(HeaderName::from_static("x-request-id"), &ctx.request_id)
+        .header(
+            HeaderName::from_static("traceparent"),
+            trace_ctx.format_traceparent(),
+        )
+        .header(
+            HeaderName::from_static("x-ferry-hop"),
+            trace_ctx.hop.to_string(),
+        )
+        .header(
+            HeaderName::from_static("x-ferry-via"),
+            trace_ctx.next_via(node_id),
+        )
         .header(
             HeaderName::from_static("x-real-ip"),
             ctx.client.real_ip.to_string(),
@@ -772,7 +1322,7 @@ async fn forward_once(
 
 fn is_hop_by_hop(name: &str) -> bool {
     matches!(
-        name.to_ascii_lowercase().as_str(),
+        name,
         "connection"
             | "keep-alive"
             | "proxy-authenticate"

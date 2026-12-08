@@ -29,6 +29,7 @@ COPY crates/ferry-ratelimit/Cargo.toml crates/ferry-ratelimit/Cargo.toml
 COPY crates/ferry-waf/Cargo.toml crates/ferry-waf/Cargo.toml
 COPY crates/ferry-cache/Cargo.toml crates/ferry-cache/Cargo.toml
 COPY crates/ferry-audit/Cargo.toml crates/ferry-audit/Cargo.toml
+COPY crates/ferry-trace/Cargo.toml crates/ferry-trace/Cargo.toml
 COPY crates/ferry-upstream/Cargo.toml crates/ferry-upstream/Cargo.toml
 COPY crates/ferry-ingress/Cargo.toml crates/ferry-ingress/Cargo.toml
 COPY crates/ferry-escaper/Cargo.toml crates/ferry-escaper/Cargo.toml

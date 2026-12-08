@@ -12,7 +12,7 @@ PLATFORMS ?= linux/amd64,linux/arm64
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build release test test-unit test-e2e check-config simulate run clean \
+.PHONY: help tree build release test test-unit test-e2e check-config simulate run clean \
         docker-build docker-buildx up up-obs down restart reload logs ps smoke
 
 help: ## Show available make targets
@@ -21,6 +21,9 @@ help: ## Show available make targets
 	/^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) }' $(MAKEFILE_LIST)
 
 ##@ Local Rust Development
+
+tree: ## Show project directory structure (excluding target/)
+	tree --ignore-case -I "target" -L2
 
 build: ## Build debug binaries (ferry & ferry-ctl)
 	$(CARGO) build --bins

@@ -9,6 +9,29 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 
 #[derive(Debug, Clone)]
+pub struct ConnectTraceMeta {
+    pub request_id: String,
+    pub traceparent: String,
+    pub hop: u32,
+    pub via: String,
+    pub xray: bool,
+}
+
+pub struct EscaperDialOutcome {
+    pub stream: TcpStream,
+    pub parent_proxy_status: Option<String>,
+    pub parent_server_timing: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct EscaperDialError {
+    pub error: ProxyError,
+    pub parent_status: Option<u16>,
+    pub parent_proxy_status: Option<String>,
+    pub parent_server_timing: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub enum EgressEscaper {
     Direct {
         bind_ip: Option<IpAddr>,
@@ -70,6 +93,14 @@ impl EgressEscaper {
         }
     }
 
+    pub fn kind_str(&self) -> &'static str {
+        match self {
+            EgressEscaper::Direct { .. } => "direct",
+            EgressEscaper::ProxyChain { .. } => "proxy_chain",
+            EgressEscaper::Deny { .. } => "deny",
+        }
+    }
+
     /// Dial destination through Direct (using pre-verified SocketAddr) or ProxyChain (HTTP CONNECT)
     pub async fn connect(
         &self,
@@ -77,15 +108,39 @@ impl EgressEscaper {
         dst_port: u16,
         verified_addr: Option<SocketAddr>,
     ) -> Result<TcpStream, ProxyError> {
+        self.connect_with_trace(dst_host, dst_port, verified_addr, None)
+            .await
+            .map(|o| o.stream)
+            .map_err(|e| e.error)
+    }
+
+    /// Dial destination with multi-hop trace propagation (`CONNECT` headers) and parent `Proxy-Status` / `Server-Timing` capture.
+    pub async fn connect_with_trace(
+        &self,
+        dst_host: &str,
+        dst_port: u16,
+        verified_addr: Option<SocketAddr>,
+        trace_meta: Option<&ConnectTraceMeta>,
+    ) -> Result<EscaperDialOutcome, EscaperDialError> {
         match self {
-            EgressEscaper::Deny { message, .. } => Err(ProxyError::Forbidden(message.clone())),
+            EgressEscaper::Deny { message, .. } => Err(EscaperDialError {
+                error: ProxyError::Forbidden(message.clone()),
+                parent_status: None,
+                parent_proxy_status: None,
+                parent_server_timing: None,
+            }),
             EgressEscaper::Direct {
                 bind_ip,
                 connect_timeout,
             } => {
-                let target = verified_addr.ok_or_else(|| ProxyError::UpstreamConnect {
-                    target: format!("{dst_host}:{dst_port}"),
-                    detail: "missing resolved target address".into(),
+                let target = verified_addr.ok_or_else(|| EscaperDialError {
+                    error: ProxyError::UpstreamConnect {
+                        target: format!("{dst_host}:{dst_port}"),
+                        detail: "missing resolved target address".into(),
+                    },
+                    parent_status: None,
+                    parent_proxy_status: None,
+                    parent_server_timing: None,
                 })?;
 
                 let fut = async {
@@ -101,16 +156,32 @@ impl EgressEscaper {
                     }
                 };
 
-                tokio::time::timeout(*connect_timeout, fut)
+                let stream = tokio::time::timeout(*connect_timeout, fut)
                     .await
-                    .map_err(|_| ProxyError::UpstreamTimeout {
-                        target: format!("{dst_host}:{dst_port}"),
-                        detail: "egress direct connect timeout".into(),
+                    .map_err(|_| EscaperDialError {
+                        error: ProxyError::UpstreamTimeout {
+                            target: format!("{dst_host}:{dst_port}"),
+                            detail: "egress direct connect timeout".into(),
+                        },
+                        parent_status: None,
+                        parent_proxy_status: None,
+                        parent_server_timing: None,
                     })?
-                    .map_err(|e| ProxyError::UpstreamConnect {
-                        target: format!("{dst_host}:{dst_port}"),
-                        detail: e.to_string(),
-                    })
+                    .map_err(|e| EscaperDialError {
+                        error: ProxyError::UpstreamConnect {
+                            target: format!("{dst_host}:{dst_port}"),
+                            detail: e.to_string(),
+                        },
+                        parent_status: None,
+                        parent_proxy_status: None,
+                        parent_server_timing: None,
+                    })?;
+
+                Ok(EscaperDialOutcome {
+                    stream,
+                    parent_proxy_status: None,
+                    parent_server_timing: None,
+                })
             }
             EgressEscaper::ProxyChain {
                 proxy_addr,
@@ -118,12 +189,16 @@ impl EgressEscaper {
                 connect_timeout,
             } => {
                 let fut = async {
-                    let mut stream = TcpStream::connect(proxy_addr).await.map_err(|e| {
-                        ProxyError::UpstreamConnect {
-                            target: proxy_addr.clone(),
-                            detail: format!("parent proxy connect failed: {e}"),
-                        }
-                    })?;
+                    let mut stream =
+                        TcpStream::connect(proxy_addr).await.map_err(|e| EscaperDialError {
+                            error: ProxyError::UpstreamConnect {
+                                target: proxy_addr.clone(),
+                                detail: format!("parent proxy connect failed: {e}"),
+                            },
+                            parent_status: None,
+                            parent_proxy_status: None,
+                            parent_server_timing: None,
+                        })?;
 
                     let connect_target = if dst_host.contains(':') && !dst_host.starts_with('[') {
                         format!("[{dst_host}]:{dst_port}")
@@ -136,24 +211,39 @@ impl EgressEscaper {
                     if let Some(auth) = proxy_auth_header {
                         req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
                     }
+                    if let Some(meta) = trace_meta {
+                        req.push_str(&format!("X-Request-Id: {}\r\n", meta.request_id));
+                        req.push_str(&format!("traceparent: {}\r\n", meta.traceparent));
+                        req.push_str(&format!("X-Ferry-Hop: {}\r\n", meta.hop));
+                        req.push_str(&format!("X-Ferry-Via: {}\r\n", meta.via));
+                        if meta.xray {
+                            req.push_str("X-Ferry-Trace: 1\r\n");
+                        }
+                    }
                     req.push_str("\r\n");
 
-                    stream.write_all(req.as_bytes()).await.map_err(|e| {
-                        ProxyError::UpstreamProtocol {
+                    stream.write_all(req.as_bytes()).await.map_err(|e| EscaperDialError {
+                        error: ProxyError::UpstreamProtocol {
                             target: proxy_addr.clone(),
                             detail: format!("write CONNECT to parent failed: {e}"),
-                        }
+                        },
+                        parent_status: None,
+                        parent_proxy_status: None,
+                        parent_server_timing: None,
                     })?;
 
                     // Read parent HTTP response headers until \r\n\r\n
                     let mut buf = Vec::with_capacity(256);
                     let mut byte = [0u8; 1];
                     while buf.len() < 8192 {
-                        let n = stream.read(&mut byte).await.map_err(|e| {
-                            ProxyError::UpstreamProtocol {
+                        let n = stream.read(&mut byte).await.map_err(|e| EscaperDialError {
+                            error: ProxyError::UpstreamProtocol {
                                 target: proxy_addr.clone(),
                                 detail: format!("read CONNECT reply failed: {e}"),
-                            }
+                            },
+                            parent_status: None,
+                            parent_proxy_status: None,
+                            parent_server_timing: None,
                         })?;
                         if n == 0 {
                             break;
@@ -164,29 +254,55 @@ impl EgressEscaper {
                         }
                     }
 
-                    let status_line = std::str::from_utf8(&buf)
-                        .ok()
-                        .and_then(|s| s.lines().next())
-                        .unwrap_or("");
+                    let raw_headers = String::from_utf8_lossy(&buf);
+                    let mut lines = raw_headers.lines();
+                    let status_line = lines.next().unwrap_or("");
                     let code = status_line
                         .split_whitespace()
                         .nth(1)
                         .and_then(|c| c.parse::<u16>().ok())
                         .unwrap_or(0);
+
+                    let mut parent_proxy_status = None;
+                    let mut parent_server_timing = None;
+                    for hdr_line in lines {
+                        if let Some((k, v)) = hdr_line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("proxy-status") {
+                                parent_proxy_status = Some(v.trim().to_string());
+                            } else if k.trim().eq_ignore_ascii_case("server-timing") {
+                                parent_server_timing = Some(v.trim().to_string());
+                            }
+                        }
+                    }
+
                     if code != 200 {
-                        return Err(ProxyError::UpstreamProtocol {
-                            target: proxy_addr.clone(),
-                            detail: format!("parent proxy rejected CONNECT with HTTP {code}"),
+                        return Err(EscaperDialError {
+                            error: ProxyError::UpstreamProtocol {
+                                target: proxy_addr.clone(),
+                                detail: format!("parent proxy rejected CONNECT with HTTP {code}"),
+                            },
+                            parent_status: Some(code),
+                            parent_proxy_status,
+                            parent_server_timing,
                         });
                     }
-                    Ok(stream)
+                    Ok(EscaperDialOutcome {
+                        stream,
+                        parent_proxy_status,
+                        parent_server_timing,
+                    })
                 };
 
                 tokio::time::timeout(*connect_timeout, fut)
                     .await
-                    .map_err(|_| ProxyError::UpstreamTimeout {
-                        target: proxy_addr.clone(),
-                        detail: "parent proxy CONNECT timeout".into(),
+                    .map_err(|_| EscaperDialError {
+                        error: ProxyError::UpstreamTimeout {
+                            target: proxy_addr.clone(),
+                            detail: "parent proxy CONNECT timeout".into(),
+                        },
+                        parent_status: None,
+                        parent_proxy_status: None,
+                        parent_server_timing: None,
                     })?
             }
         }

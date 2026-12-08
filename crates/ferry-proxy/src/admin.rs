@@ -3,6 +3,7 @@ use bytes::Bytes;
 use ferry_core::SecurityPosture;
 use ferry_egress::{EgressEscaper, EgressSimulateRequest};
 use ferry_ingress::{SimulateRequest, Upstream};
+use ferry_trace::RequestTrace;
 use http::{header, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -113,10 +114,35 @@ pub async fn handle_admin_request(
     req: Request<Incoming>,
 ) -> Response<BoxBody> {
     let path = req.uri().path().to_string();
+    let query_str = req.uri().query().unwrap_or("").to_string();
     let method = req.method().clone();
 
+    if let Some(trace_id) = path.strip_prefix("/api/traces/") {
+        if method == Method::GET && !trace_id.is_empty() {
+            let spans = engine.recorder().get_by_id(trace_id);
+            if spans.is_empty() {
+                return json_response(
+                    StatusCode::NOT_FOUND,
+                    &serde_json::json!({"error": format!("no trace found for id '{trace_id}'")}),
+                );
+            }
+            let refs: Vec<&RequestTrace> = spans.iter().map(|s| s.as_ref()).collect();
+            return json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "id": trace_id,
+                    "count": refs.len(),
+                    "spans": refs,
+                }),
+            );
+        }
+    }
+
     match (method, path.as_str()) {
-        (Method::GET, "/") | (Method::GET, "/ingress") | (Method::GET, "/egress") => {
+        (Method::GET, "/")
+        | (Method::GET, "/ingress")
+        | (Method::GET, "/egress")
+        | (Method::GET, "/traces") => {
             html_response(DASHBOARD_HTML)
         }
         (Method::GET, "/favicon.svg") | (Method::GET, "/favicon.ico") => {
@@ -228,6 +254,12 @@ pub async fn handle_admin_request(
             prom.push_str("# HELP ferry_security_posture Active security posture (0=normal, 1=alert, 2=wartime, 3=lockdown)\n");
             prom.push_str("# TYPE ferry_security_posture gauge\n");
             prom.push_str(&format!("ferry_security_posture {}\n", posture.as_u8()));
+            prom.push_str("# HELP ferry_flight_recorder_entries Buffered request traces in FlightRecorder\n");
+            prom.push_str("# TYPE ferry_flight_recorder_entries gauge\n");
+            prom.push_str(&format!(
+                "ferry_flight_recorder_entries {}\n",
+                engine.recorder().len()
+            ));
             let mut resp = Response::new(Full::new(Bytes::from(prom)));
             *resp.status_mut() = StatusCode::OK;
             resp.headers_mut().insert(
@@ -243,6 +275,34 @@ pub async fn handle_admin_request(
         (Method::GET, "/api/audit/recent") => {
             let recs = engine.audit().recent_records(50);
             json_response(StatusCode::OK, &recs)
+        }
+        (Method::GET, "/api/traces") => {
+            let qp = parse_query_params(&query_str);
+            let direction = qp.get("direction").map(String::as_str);
+            let status_min = qp.get("status_min").and_then(|s| s.parse::<u16>().ok());
+            let min_ms = qp.get("min_ms").and_then(|s| s.parse::<f64>().ok());
+            let reason = qp.get("reason").map(String::as_str);
+            let trace_id = qp.get("trace_id").map(String::as_str);
+            let limit = qp
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(50);
+            let items =
+                engine
+                    .recorder()
+                    .query(direction, status_min, min_ms, reason, trace_id, limit);
+            let refs: Vec<&RequestTrace> = items.iter().map(|s| s.as_ref()).collect();
+            json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "total_buffered": engine.recorder().len(),
+                    "items": refs,
+                }),
+            )
+        }
+        (Method::DELETE, "/api/traces") => {
+            let cleared = engine.recorder().clear();
+            json_response(StatusCode::OK, &serde_json::json!({"cleared": cleared}))
         }
         (Method::GET, "/api/routes") => {
             let routes = collect_ingress_routes(&engine);
@@ -550,6 +610,19 @@ fn json_response(status: StatusCode, val: &impl Serialize) -> Response<BoxBody> 
     resp
 }
 
+fn parse_query_params(q: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = pair.split_once('=') {
+            out.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    out
+}
+
 fn html_response(html: &'static str) -> Response<BoxBody> {
     let mut resp = Response::new(Full::new(Bytes::from_static(html.as_bytes())));
     *resp.status_mut() = StatusCode::OK;
@@ -580,6 +653,12 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
     .tab { padding:7px 16px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--muted); cursor:pointer; font-size:13px; font-weight:600; text-decoration:none; }
     .tab.active-ingress { background:#1f6feb26; border-color:var(--accent); color:var(--accent); }
     .tab.active-egress { background:#a371f726; border-color:var(--purple); color:var(--purple); }
+    .tab.active-traces { background:#d2992226; border-color:var(--warn); color:var(--warn); }
+    .wf-row { display:grid; grid-template-columns:170px 1fr 75px; gap:10px; align-items:center; padding:5px 0; border-bottom:1px solid #21262d; font-size:12px; }
+    .wf-track { position:relative; height:14px; background:#0d1117; border-radius:4px; overflow:hidden; border:1px solid #21262d; }
+    .wf-bar { position:absolute; top:0; bottom:0; min-width:3px; border-radius:3px; background:var(--accent); }
+    .wf-bar.err { background:var(--err); }
+    .wf-bar.sc { background:var(--warn); }
     .meta { font-size:12px; color:var(--muted); display:flex; gap:14px; align-items:center; flex-wrap:wrap; }
     .meta a { color:var(--accent); text-decoration:none; }
     .posture-bar { display:flex; gap:4px; align-items:center; background:var(--bg); padding:3px; border-radius:8px; border:1px solid var(--border); }
@@ -623,6 +702,7 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
       <nav class="tabs">
         <a id="tab-ingress" class="tab" href="/ingress" onclick="switchPage('ingress');return false;">Ingress 入站 (ferry-upstream)</a>
         <a id="tab-egress" class="tab" href="/egress" onclick="switchPage('egress');return false;">Egress 出站 (ferry-escaper)</a>
+        <a id="tab-traces" class="tab" href="/traces" onclick="switchPage('traces');return false;">Traces 黑匣子 (FlightRecorder)</a>
       </nav>
     </div>
     <div class="meta">
@@ -745,22 +825,73 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
         </table>
       </div>
     </section>
+
+    <!-- ==================== TRACES FLIGHT RECORDER PAGE ==================== -->
+    <section id="page-traces" class="page">
+      <div class="card" style="margin-bottom:16px">
+        <h3>Flight Recorder Search &amp; Filters <span class="badge info" id="trace-count-badge">0 buffered</span></h3>
+        <div class="form-row">
+          <input id="trId" placeholder="Request-ID or Trace-ID (exact lookup)" style="width:270px" />
+          <select id="trDir">
+            <option value="">All Directions</option>
+            <option value="ingress">Ingress</option>
+            <option value="egress">Egress</option>
+          </select>
+          <select id="trStatus">
+            <option value="">Any Status</option>
+            <option value="400">4xx / 5xx (&gt;=400)</option>
+            <option value="500">5xx Only (&gt;=500)</option>
+          </select>
+          <input id="trReason" placeholder="Reason code (e.g. SSRF, WAF)" style="width:190px" />
+          <button class="btn" onclick="loadTraces()">Query Traces</button>
+          <button onclick="clearTraces()">Clear Buffer</button>
+        </div>
+        <div style="font-size:12px;color:var(--muted)">
+          Tip: Add header <code>X-Ferry-Trace: 1</code> to any curl request to force X-Ray waterfall capture (even on fast 200 OK) + receive <code>Server-Timing</code> &amp; <code>Proxy-Status</code> headers.
+        </div>
+      </div>
+
+      <div class="row">
+        <div class="card">
+          <h3>Recorded Traces (click row to inspect waterfall)</h3>
+          <table>
+            <thead><tr><th>Time / Hop</th><th>Dir</th><th>Request / Target</th><th>Status / Code</th><th>Total</th></tr></thead>
+            <tbody id="trace-list"></tbody>
+          </table>
+        </div>
+
+        <div class="card">
+          <h3>Stage Waterfall &amp; Decision Inspector</h3>
+          <div id="trace-detail" style="font-size:13px;color:var(--muted)">Select a recorded trace on the left to inspect its stage waterfall, rule skips, DNS/SSRF IPs, upstream retries, and redacted headers.</div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <script>
-    let currentPage = window.location.pathname === '/egress' ? 'egress' : 'ingress';
+    function detectPage() {
+      const p = window.location.pathname;
+      if (p === '/egress') return 'egress';
+      if (p === '/traces') return 'traces';
+      return 'ingress';
+    }
+    let currentPage = detectPage();
+    let cachedTraces = [];
 
     function switchPage(page, push = true) {
       currentPage = page;
       document.getElementById('page-ingress').classList.toggle('visible', page === 'ingress');
       document.getElementById('page-egress').classList.toggle('visible', page === 'egress');
+      document.getElementById('page-traces').classList.toggle('visible', page === 'traces');
       document.getElementById('tab-ingress').className = 'tab' + (page === 'ingress' ? ' active-ingress' : '');
       document.getElementById('tab-egress').className = 'tab' + (page === 'egress' ? ' active-egress' : '');
+      document.getElementById('tab-traces').className = 'tab' + (page === 'traces' ? ' active-traces' : '');
       if (push) history.pushState({ page }, '', '/' + page);
+      if (page === 'traces') loadTraces();
     }
 
     window.addEventListener('popstate', () => {
-      switchPage(window.location.pathname === '/egress' ? 'egress' : 'ingress', false);
+      switchPage(detectPage(), false);
     });
 
     async function refresh() {
@@ -852,6 +983,88 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
       document.getElementById('egress-events').innerHTML = egrEvents.map(e =>
         `<tr><td>${e.timestamp}</td><td>${e.route}</td><td>${e.client_ip}</td><td>${e.method} ${e.host}</td><td>${e.status}</td><td>${e.reason}</td></tr>`
       ).join('') || '<tr><td colspan="6" style="color:var(--muted)">No egress blocks or errors recorded yet.</td></tr>';
+
+      if (currentPage === 'traces') loadTraces();
+    }
+
+    async function loadTraces() {
+      const exactId = document.getElementById('trId').value.trim();
+      let items = [];
+      let total = 0;
+      if (exactId) {
+        const res = await fetch('/api/traces/' + encodeURIComponent(exactId));
+        if (res.ok) {
+          const data = await res.json();
+          items = data.spans || [];
+          total = items.length;
+        }
+      } else {
+        const params = new URLSearchParams();
+        const d = document.getElementById('trDir').value;
+        const s = document.getElementById('trStatus').value;
+        const r = document.getElementById('trReason').value.trim();
+        if (d) params.set('direction', d);
+        if (s) params.set('status_min', s);
+        if (r) params.set('reason', r);
+        params.set('limit', '50');
+        const res = await fetch('/api/traces?' + params.toString());
+        if (res.ok) {
+          const data = await res.json();
+          items = data.items || [];
+          total = data.total_buffered || 0;
+        }
+      }
+      cachedTraces = items;
+      document.getElementById('trace-count-badge').textContent = `${total} buffered`;
+      document.getElementById('trace-list').innerHTML = items.map((t, idx) => `
+        <tr style="cursor:pointer" onclick="inspectTrace(${idx})">
+          <td><div>${(t.timestamp||'').slice(11,23)}</div><div style="font-size:11px;color:var(--muted)">hop=${t.hop} · ${t.node_id}</div></td>
+          <td><span class="badge ${t.direction==='egress'?'purple':'info'}">${t.direction}</span></td>
+          <td><div><code>${t.method}</code> ${t.host}${t.direction==='ingress'?t.path:''}</div><div style="font-size:11px;color:var(--muted)">req=${t.request_id} · ip=${t.client_ip}</div></td>
+          <td><span class="badge ${t.status>=400?'err':'ok'}">${t.status}</span><div style="font-size:11px;color:var(--muted);margin-top:2px">${t.reason_code}</div></td>
+          <td><strong>${t.total_ms.toFixed(2)} ms</strong></td>
+        </tr>`).join('') || '<tr><td colspan="5" style="color:var(--muted)">No matching traces recorded yet.</td></tr>';
+    }
+
+    function inspectTrace(idx) {
+      const t = cachedTraces[idx];
+      if (!t) return;
+      const total = Math.max(t.total_ms || 0.001, 0.001);
+      const wfHtml = (t.stages || []).map(s => {
+        const left = Math.min(96, Math.max(0, (s.start_offset_ms / total) * 100));
+        const width = Math.min(100 - left, Math.max(2, (s.duration_ms / total) * 100));
+        const cls = s.outcome === 'error' ? 'err' : (s.outcome === 'short_circuit' ? 'sc' : '');
+        return `<div class="wf-row">
+          <div><code>${s.name}</code><div style="font-size:11px;color:var(--muted)">${s.detail || s.outcome}</div></div>
+          <div class="wf-track"><div class="wf-bar ${cls}" style="left:${left}%;width:${width}%"></div></div>
+          <div style="text-align:right;font-family:monospace">${s.duration_ms.toFixed(2)}ms</div>
+        </div>`;
+      }).join('') || '<div style="color:var(--muted)">No stages recorded.</div>';
+
+      const matchHtml = (t.match_trace || []).length
+        ? `<h4 style="margin:12px 0 6px">Rule Evaluation Trace</h4>` + t.match_trace.map(m =>
+            `<div style="font-size:12px;padding:2px 0"><span class="badge ${m.outcome==='matched'?'ok':(m.outcome==='denied'?'err':'')}">${m.outcome}</span> <strong>${m.rule}</strong> (pri=${m.priority}) — ${m.reason}</div>`
+          ).join('')
+        : '';
+
+      document.getElementById('trace-detail').innerHTML = `
+        <div style="margin-bottom:10px">
+          <div><strong>Request ID:</strong> <code>${t.request_id}</code> · <strong>Trace ID:</strong> <code>${t.trace_id}</code></div>
+          <div style="margin-top:4px;font-size:12px;color:var(--muted)">Node: <code>${t.node_id}</code> · Hop: ${t.hop} ${t.via && t.via.length ? `(via: ${t.via.join(' → ')})` : ''} · Triggers: ${(t.trigger_reasons||[]).join(', ')}</div>
+          <div style="margin-top:4px"><strong>Reason:</strong> <code>${t.reason_code}</code> ${t.reason_detail ? `— ${t.reason_detail}` : ''}</div>
+        </div>
+        <h4 style="margin:10px 0 6px">Stage Waterfall (${t.total_ms.toFixed(2)} ms)</h4>
+        <div>${wfHtml}</div>
+        ${matchHtml}
+        <h4 style="margin:12px 0 6px">Domain &amp; Header Snapshot (Redacted)</h4>
+        <pre>${JSON.stringify({ domain_detail: t.domain_detail, req_headers: t.redacted_req_headers, resp_headers: t.redacted_resp_headers }, null, 2)}</pre>
+      `;
+    }
+
+    async function clearTraces() {
+      await fetch('/api/traces', { method: 'DELETE' });
+      document.getElementById('trace-detail').textContent = 'Buffer cleared.';
+      loadTraces();
     }
 
     async function runIngressSim() {

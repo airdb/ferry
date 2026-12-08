@@ -7,5 +7,8 @@
 pub mod escaper;
 pub mod ssrf;
 
-pub use escaper::EgressEscaper;
-pub use ssrf::{is_private_or_metadata_ip, resolve_and_verify_target};
+pub use escaper::{ConnectTraceMeta, EgressEscaper, EscaperDialError, EscaperDialOutcome};
+pub use ssrf::{
+    is_private_or_metadata_ip, resolve_and_verify_target, resolve_and_verify_target_detailed,
+    ResolvedTarget, SsrfResolveError,
+};

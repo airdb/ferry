@@ -383,6 +383,7 @@ dependencies = [
  "clap",
  "ferry-config",
  "ferry-proxy",
+ "ferry-trace",
  "serde_json",
 ]
 
@@ -400,6 +401,7 @@ dependencies = [
  "ferry-expr",
  "ferry-plugin",
  "ferry-router",
+ "ferry-trace",
  "http",
  "http-body-util",
  "hyper",
@@ -459,6 +461,7 @@ dependencies = [
  "ferry-expr",
  "ferry-plugin",
  "ferry-router",
+ "ferry-trace",
  "ferry-transport",
  "ferry-upstream",
  "http",
@@ -512,6 +515,7 @@ dependencies = [
  "ferry-core",
  "ferry-egress",
  "ferry-ingress",
+ "ferry-trace",
  "http",
  "http-body-util",
  "hyper",
@@ -541,6 +545,22 @@ dependencies = [
  "http",
  "ipnet",
  "serde",
+]
+
+[[package]]
+name = "ferry-trace"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "ferry-core",
+ "ferry-router",
+ "hmac",
+ "http",
+ "ipnet",
+ "parking_lot",
+ "serde",
+ "sha2",
+ "uuid",
 ]
 
 [[package]]
