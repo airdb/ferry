@@ -140,15 +140,16 @@ impl FerryEngine {
         let rbac_compiled = Arc::new(AdminRbac::compile(&cfg.admin)?);
         let audit = build_audit_engine(&cfg.audit, Arc::clone(&posture));
         let audit_engine = Arc::new(ArcSwap::from(audit));
-        let egress_compiled = Arc::new(CompiledEgressSnapshot::compile_with_runtime(
-            &cfg,
-            Arc::clone(&posture),
-            Some(Arc::clone(&audit_engine)),
-        )?);
         let ingress_compiled = Arc::new(CompiledIngressSnapshot::compile_with_runtime(
             cfg,
             Arc::clone(&posture),
             Some(Arc::clone(&audit_engine)),
+        )?);
+        let egress_compiled = Arc::new(CompiledEgressSnapshot::compile_with_full_runtime(
+            &ingress_compiled.config,
+            Arc::clone(&posture),
+            Some(Arc::clone(&audit_engine)),
+            ingress_compiled.auto_tls.clone(),
         )?);
         let l4_compiled = Arc::new(L4StreamManager::compile(
             &ingress_compiled.config,
@@ -253,17 +254,18 @@ impl FerryEngine {
         new_cfg.normalize();
         let new_rbac = Arc::new(AdminRbac::compile(&new_cfg.admin)?);
         let new_audit = build_audit_engine(&new_cfg.audit, Arc::clone(&self.posture));
-        let egress_compiled = Arc::new(CompiledEgressSnapshot::compile_with_runtime(
-            &new_cfg,
-            Arc::clone(&self.posture),
-            Some(Arc::clone(&self.audit_engine)),
-        )?);
         let trace_max = new_cfg.trace.max_entries;
         let trace_slow = new_cfg.trace.slow_threshold_ms;
         let ingress_compiled = Arc::new(CompiledIngressSnapshot::compile_with_runtime(
             new_cfg,
             Arc::clone(&self.posture),
             Some(Arc::clone(&self.audit_engine)),
+        )?);
+        let egress_compiled = Arc::new(CompiledEgressSnapshot::compile_with_full_runtime(
+            &ingress_compiled.config,
+            Arc::clone(&self.posture),
+            Some(Arc::clone(&self.audit_engine)),
+            ingress_compiled.auto_tls.clone(),
         )?);
         let l4_compiled = Arc::new(L4StreamManager::compile(
             &ingress_compiled.config,

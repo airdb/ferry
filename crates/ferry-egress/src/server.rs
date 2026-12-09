@@ -1,3 +1,4 @@
+use crate::mitm::{serve_selective_mitm_tunnel, MitmDecision, MitmTunnelContext};
 use crate::policy::{CompiledEgressListener, CompiledEgressPolicy, CompiledEgressSnapshot};
 use arc_swap::ArcSwap;
 use base64::engine::general_purpose::STANDARD;
@@ -35,38 +36,39 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-type ProxyBody = BoxBody<Bytes, hyper::Error>;
+pub(crate) type ProxyBody = BoxBody<Bytes, hyper::Error>;
 
 pub struct EgressServer {
-    snapshot: Arc<ArcSwap<CompiledEgressSnapshot>>,
-    audit: Arc<ArcSwap<AuditEngine>>,
-    metrics: Arc<MetricsStore>,
-    recorder: Arc<FlightRecorder>,
-    mirror_hub: Arc<MirrorStatsHub>,
-    conn_pool: Arc<HttpKeepAlivePool>,
-    conn_mgr: Arc<ConnManager>,
-    fp_hub: Arc<FpStatsHub>,
+    pub(crate) snapshot: Arc<ArcSwap<CompiledEgressSnapshot>>,
+    pub(crate) audit: Arc<ArcSwap<AuditEngine>>,
+    pub(crate) metrics: Arc<MetricsStore>,
+    pub(crate) recorder: Arc<FlightRecorder>,
+    pub(crate) mirror_hub: Arc<MirrorStatsHub>,
+    pub(crate) conn_pool: Arc<HttpKeepAlivePool>,
+    pub(crate) conn_mgr: Arc<ConnManager>,
+    pub(crate) fp_hub: Arc<FpStatsHub>,
 }
 
-struct EgressTraceState {
-    node_id: String,
-    trace_ctx: TraceContext,
-    timeline: RequestTimeline,
-    match_steps: Vec<MatchStepRecord>,
-    policy_name: Option<String>,
-    escaper_name: Option<String>,
-    escaper_kind: Option<String>,
-    dst_host: String,
-    dst_port: u16,
-    dns_resolved_ips: Vec<String>,
-    ssrf_checked: bool,
-    ssrf_blocked_ip: Option<String>,
-    dialed_addr: Option<String>,
-    conn_reused: Option<bool>,
-    tunnel_mode: bool,
-    close_reason: Option<String>,
-    parent_proxy_status: Option<String>,
-    parent_server_timing: Option<String>,
+pub(crate) struct EgressTraceState {
+    pub(crate) node_id: String,
+    pub(crate) trace_ctx: TraceContext,
+    pub(crate) timeline: RequestTimeline,
+    pub(crate) match_steps: Vec<MatchStepRecord>,
+    pub(crate) policy_name: Option<String>,
+    pub(crate) escaper_name: Option<String>,
+    pub(crate) escaper_kind: Option<String>,
+    pub(crate) dst_host: String,
+    pub(crate) dst_port: u16,
+    pub(crate) dns_resolved_ips: Vec<String>,
+    pub(crate) ssrf_checked: bool,
+    pub(crate) ssrf_blocked_ip: Option<String>,
+    pub(crate) dialed_addr: Option<String>,
+    pub(crate) conn_reused: Option<bool>,
+    pub(crate) tunnel_mode: bool,
+    pub(crate) mitm_decrypted: bool,
+    pub(crate) close_reason: Option<String>,
+    pub(crate) parent_proxy_status: Option<String>,
+    pub(crate) parent_server_timing: Option<String>,
 }
 
 impl EgressServer {
@@ -364,6 +366,7 @@ impl EgressServer {
             dialed_addr: None,
             conn_reused: None,
             tunnel_mode: method == Method::CONNECT,
+            mitm_decrypted: false,
             close_reason: None,
             parent_proxy_status: None,
             parent_server_timing: None,
@@ -762,6 +765,23 @@ impl EgressServer {
             self.conn_mgr.tune_tcp(&upstream_stream);
             ctx.upstream_addr = tstate.dialed_addr.clone();
 
+            let mitm_decision = snap.mitm.decide(&dst_host, policy.mitm);
+            let mitm_pair = if mitm_decision == MitmDecision::Decrypt {
+                match (snap.auto_tls.clone(), snap.mitm.upstream_tls.clone()) {
+                    (Some(auto_tls), Some(up_tls)) => {
+                        tstate.mitm_decrypted = true;
+                        ctx.add_tag("mitm:selective");
+                        Some((auto_tls, up_tls))
+                    }
+                    _ => None,
+                }
+            } else {
+                if mitm_decision == MitmDecision::BypassPinned {
+                    ctx.add_tag("mitm:bypass_pinned");
+                }
+                None
+            };
+
             let mut resp = Response::builder()
                 .status(StatusCode::OK)
                 .body(full_body(Bytes::new()))
@@ -781,6 +801,7 @@ impl EgressServer {
 
             let srv_c = Arc::clone(&self);
             let pol_c = Arc::clone(&policy);
+            let snap_c = Arc::clone(&snap);
             let sniff_connect =
                 snap.fingerprint_cfg.enabled && snap.fingerprint_cfg.egress_connect_sniff;
             let known_ja4_clone = snap.fingerprint_cfg.known_ja4.clone();
@@ -789,6 +810,35 @@ impl EgressServer {
                 let relay_t0 = tstate.timeline.begin();
                 match hyper::upgrade::on(req).await {
                     Ok(upgraded) => {
+                        if let Some((auto_tls, upstream_tls)) = mitm_pair {
+                            let mctx = MitmTunnelContext {
+                                listener_name: ctx.listener_name.clone(),
+                                base_client: ctx.client.clone(),
+                                geo: ctx.geo.clone(),
+                                auth_user: ctx.auth_user.clone(),
+                                auth_groups: ctx.auth_groups.clone(),
+                                tenant_id: ctx.tenant_id.clone(),
+                                dst_host: tstate.dst_host.clone(),
+                                dst_port: tstate.dst_port,
+                                verified_addr,
+                                outer_ctx: ctx,
+                                outer_tstate: tstate,
+                                outer_resp_headers: captured_resp_headers,
+                                policy: pol_c,
+                                snap: snap_c,
+                                auto_tls,
+                                upstream_tls,
+                            };
+                            serve_selective_mitm_tunnel(
+                                srv_c,
+                                upgraded,
+                                upstream_stream,
+                                mctx,
+                                relay_t0,
+                            )
+                            .await;
+                            return;
+                        }
                         let mut client_io = TokioIo::new(upgraded);
                         let mut up_io = upstream_stream;
                         let tracked = srv_c.conn_mgr.registry().register(RegisterConnSpec {
@@ -1255,7 +1305,7 @@ impl EgressServer {
         Ok(rebuilt)
     }
 
-    fn finalize_and_record(
+    pub(crate) fn finalize_and_record(
         &self,
         ctx: &RequestContext,
         tstate: &mut EgressTraceState,
@@ -1280,7 +1330,7 @@ impl EgressServer {
         self.record_trace_snapshot(ctx, tstate, status, reason_code, detail, resp_headers);
     }
 
-    fn record_trace_snapshot(
+    pub(crate) fn record_trace_snapshot(
         &self,
         ctx: &RequestContext,
         tstate: &EgressTraceState,
@@ -1343,6 +1393,7 @@ impl EgressServer {
                 ssrf_blocked_ip: tstate.ssrf_blocked_ip.clone(),
                 dialed_addr: tstate.dialed_addr.clone(),
                 tunnel_mode: tstate.tunnel_mode,
+                mitm_decrypted: tstate.mitm_decrypted,
                 close_reason: tstate.close_reason.clone(),
                 parent_proxy_status: tstate.parent_proxy_status.clone(),
                 parent_server_timing: tstate.parent_server_timing.clone(),
@@ -1352,7 +1403,7 @@ impl EgressServer {
         });
     }
 
-    fn record_egress(
+    pub(crate) fn record_egress(
         &self,
         ctx: &RequestContext,
         policy: &str,
@@ -1376,7 +1427,7 @@ impl EgressServer {
         );
     }
 
-    async fn finish_policy_logging(
+    pub(crate) async fn finish_policy_logging(
         &self,
         policy: &CompiledEgressPolicy,
         ctx: &RequestContext,
@@ -1426,7 +1477,19 @@ fn inject_egress_trace_headers(
     let lvl = tstate.trace_ctx.xray_level;
     if lvl >= 2 {
         let conn_str = if tstate.tunnel_mode && status == 200 {
-            "tunnel"
+            if tstate.mitm_decrypted {
+                "mitm_tunnel"
+            } else if ctx.tags.iter().any(|t| t == "mitm:bypass_pinned") {
+                "tunnel(bypass_pinned)"
+            } else {
+                "tunnel"
+            }
+        } else if tstate.mitm_decrypted {
+            match tstate.conn_reused {
+                Some(true) => "mitm_reused",
+                Some(false) => "mitm_new",
+                None => "mitm",
+            }
         } else {
             match tstate.conn_reused {
                 Some(true) => "reused",
@@ -1551,7 +1614,7 @@ fn attach_standard_headers(
     }
 }
 
-fn classify_plugin_code(prefix: &str, category: &str, status: u16) -> &'static str {
+pub(crate) fn classify_plugin_code(prefix: &str, category: &str, status: u16) -> &'static str {
     match (prefix, category, status) {
         (_, "ip_acl", _) => "EGR_IP_ACL_DENY",
         (_, "dlp", _) => "EGR_DLP_BLOCK",
@@ -1576,7 +1639,7 @@ fn verify_proxy_auth(ctx: &RequestContext, listener: &CompiledEgressListener) ->
     }
 }
 
-fn format_host_port(host: &str, port: u16) -> String {
+pub(crate) fn format_host_port(host: &str, port: u16) -> String {
     if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
     } else {
@@ -1635,11 +1698,11 @@ fn extract_destination(req: &Request<Incoming>) -> Option<(String, u16)> {
     Some(parse_host_header(host_hdr, 80))
 }
 
-fn full_body(b: Bytes) -> ProxyBody {
+pub(crate) fn full_body(b: Bytes) -> ProxyBody {
     Full::new(b).map_err(|never| match never {}).boxed()
 }
 
-fn text_response(status: StatusCode, msg: &str) -> Response<ProxyBody> {
+pub(crate) fn text_response(status: StatusCode, msg: &str) -> Response<ProxyBody> {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
@@ -1647,7 +1710,7 @@ fn text_response(status: StatusCode, msg: &str) -> Response<ProxyBody> {
         .unwrap()
 }
 
-fn simple_to_hyper(sresp: SimpleResponse) -> Response<ProxyBody> {
+pub(crate) fn simple_to_hyper(sresp: SimpleResponse) -> Response<ProxyBody> {
     let mut builder = Response::builder().status(sresp.status);
     for (k, v) in &sresp.headers {
         builder = builder.header(k, v);

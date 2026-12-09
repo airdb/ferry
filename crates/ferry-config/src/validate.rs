@@ -303,6 +303,20 @@ pub fn validate_config(cfg: &FerryConfig) -> Result<(), ProxyError> {
     }
 
     // Validate Egress domain
+    if cfg.egress.mitm.enabled {
+        if !cfg.tls.auto_mode.trim().eq_ignore_ascii_case("local_ca") {
+            return Err(ProxyError::Config(format!(
+                "egress.mitm.enabled = true requires [tls] auto_mode = \"local_ca\" (found '{}')",
+                cfg.tls.auto_mode
+            )));
+        }
+        if cfg.egress.mitm.handshake_timeout_secs == 0 {
+            return Err(ProxyError::Config(
+                "egress.mitm.handshake_timeout_secs must be >= 1".into(),
+            ));
+        }
+    }
+
     for (lname, l) in &cfg.egress.listeners {
         l.addr.parse::<SocketAddr>().map_err(|e| {
             ProxyError::Config(format!(
@@ -341,11 +355,18 @@ pub fn validate_config(cfg: &FerryConfig) -> Result<(), ProxyError> {
     }
 
     for (pname, pol) in &cfg.egress.policies {
-        if !cfg.egress.listeners.contains_key(&pol.listener) {
+        let target_listeners = pol.target_listeners(&cfg.egress.listeners);
+        if target_listeners.is_empty() {
             return Err(ProxyError::Config(format!(
-                "egress policy '{pname}' references unknown egress listener '{}'",
-                pol.listener
+                "egress policy '{pname}' matches no egress listeners"
             )));
+        }
+        for tl in &target_listeners {
+            if !cfg.egress.listeners.contains_key(tl) {
+                return Err(ProxyError::Config(format!(
+                    "egress policy '{pname}' references unknown egress listener '{tl}'"
+                )));
+            }
         }
         if !cfg.egress.escapers.contains_key(&pol.escaper) {
             return Err(ProxyError::Config(format!(
@@ -743,6 +764,41 @@ escaper = "api"
 "#;
         let cfg: FerryConfig = toml::from_str(raw).unwrap();
         assert!(validate_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn test_egress_selective_mitm_and_wildcard_listener_validation() {
+        let valid_mitm = r#"
+[tls]
+auto_mode = "local_ca"
+
+[plugins.prompt_dlp]
+category = "dlp"
+mode = "mask"
+detectors = ["api_key", "cloud_credential", "private_key"]
+
+[egress.mitm]
+enabled = true
+mitm_domains = ["api.openai.com", "api.anthropic.com"]
+
+[egress.listeners.proxy_3128]
+addr = "127.0.0.1:3128"
+
+[egress.escapers.direct]
+type = "direct"
+
+[egress.policies.ai_guard]
+listener = "*"
+allow_domains = ["*"]
+plugins = ["prompt_dlp"]
+escaper = "direct"
+"#;
+        let cfg: FerryConfig = toml::from_str(valid_mitm).unwrap();
+        validate_config(&cfg).unwrap();
+
+        let bad_mitm_no_ca = valid_mitm.replace("auto_mode = \"local_ca\"", "auto_mode = \"off\"");
+        let bad_cfg: FerryConfig = toml::from_str(&bad_mitm_no_ca).unwrap();
+        assert!(validate_config(&bad_cfg).is_err());
     }
 
     #[test]

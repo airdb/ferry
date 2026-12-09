@@ -310,6 +310,19 @@ escaper = "direct_default"
 # mode = "mask" # "block" | "mask" | "audit_only" (escalates to "block" in Wartime/Lockdown)
 # detectors = ["api_key", "cloud_credential", "private_key", "credit_card", "cn_id", "prompt_injection"]
 #
+# # Domain-Selective Egress HTTPS MITM + AI Prompt DLP (3 Guardrails protecting Apple/pinned services)
+# # Export & trust LocalRootCa once: `ferry-ctl cert export-ca -o ferry-local-ca.crt`
+# [plugins.ai_prompt_dlp]
+# category = "dlp"
+# mode = "mask" # auto-redacts leaked sk-... / AKIA... / PEM private keys in-place before leaving Mac
+# detectors = ["api_key", "cloud_credential", "private_key", "credit_card", "cn_id"]
+#
+# [egress.mitm]
+# enabled = true
+# mitm_domains = ["api.openai.com", "api.anthropic.com", "generativelanguage.googleapis.com", "api.deepseek.com"]
+# protect_apple_services = true # built-in hard bypass for *.apple.com, *.icloud.com, *.mzstatic.com, *.cdn-apple.com
+# bypass_domains = ["*.1password.com"]
+#
 # [plugins.ai_quota]
 # category = "llm_quota"
 # key = "tenant+model"

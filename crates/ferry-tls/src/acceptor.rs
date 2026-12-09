@@ -157,6 +157,41 @@ impl AutoTlsRuntime {
         Arc::clone(&self.default_cert)
     }
 
+    /// Resolve or dynamically mint a leaf certificate for Egress Selective MITM,
+    /// using `sni` when present or `fallback_host` (DNS hostname or IPv4/IPv6 literal) otherwise.
+    pub fn resolve_mitm_cert(&self, sni: Option<&str>, fallback_host: &str) -> Arc<CertifiedKey> {
+        let candidate = sni
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(fallback_host)
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
+        if candidate.is_empty() {
+            return Arc::clone(&self.default_cert);
+        }
+        if self.default_san_matcher.lookup(&candidate).is_some() {
+            return Arc::clone(&self.default_cert);
+        }
+        if let Some(ca) = &self.root_ca {
+            let valid_target = is_valid_sni_hostname(&candidate)
+                || candidate.parse::<std::net::IpAddr>().is_ok();
+            if valid_target {
+                if let Some(hit) = self.sni_cache.get(&candidate) {
+                    return Arc::clone(hit.value());
+                }
+                if self.sni_cache.len() < MAX_DYNAMIC_SNI_CACHE {
+                    if let Ok(bundle) = ca.issue_leaf(std::slice::from_ref(&candidate)) {
+                        let ck = Arc::new(bundle.certified_key);
+                        self.sni_cache.insert(candidate, Arc::clone(&ck));
+                        return ck;
+                    }
+                }
+            }
+        }
+        Arc::clone(&self.default_cert)
+    }
+
     pub fn ca_cert_pem(&self) -> Option<&str> {
         self.root_ca.as_ref().map(|ca| ca.cert_pem())
     }
@@ -345,6 +380,41 @@ pub fn build_tls_acceptor_with_auto(
     cfg.alpn_protocols = alpn;
 
     Ok(TlsAcceptor::from(Arc::new(cfg)))
+}
+
+#[derive(Debug)]
+struct MitmCertResolver {
+    auto_tls: Arc<AutoTlsRuntime>,
+    fallback_host: String,
+}
+
+impl ResolvesServerCert for MitmCertResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(
+            self.auto_tls
+                .resolve_mitm_cert(client_hello.server_name(), &self.fallback_host),
+        )
+    }
+}
+
+/// Build a dynamic client-facing `TlsAcceptor` for Egress Selective MITM (`h2` + `http/1.1`),
+/// backed by the shared `AutoTlsRuntime` (`LocalRootCa`).
+pub fn build_mitm_tls_acceptor(
+    auto_tls: Arc<AutoTlsRuntime>,
+    fallback_host: String,
+) -> TlsAcceptor {
+    let resolver = Arc::new(MitmCertResolver {
+        auto_tls,
+        fallback_host,
+    });
+    let mut cfg = ServerConfig::builder_with_protocol_versions(&[
+        &rustls::version::TLS13,
+        &rustls::version::TLS12,
+    ])
+    .with_no_client_auth()
+    .with_cert_resolver(resolver);
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    TlsAcceptor::from(Arc::new(cfg))
 }
 
 pub(crate) fn load_certified_key(cert_path: &str, key_path: &str) -> Result<CertifiedKey, ProxyError> {

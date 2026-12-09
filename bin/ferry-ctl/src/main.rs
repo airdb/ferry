@@ -975,16 +975,18 @@ fn render_multi_hop_waterfall(query_id: &str, spans: &[RequestTrace]) {
                 dns_resolved_ips,
                 ssrf_blocked_ip,
                 dialed_addr,
+                mitm_decrypted,
                 close_reason,
                 parent_proxy_status,
                 ..
             } => {
                 println!(
-                    "{indent}  Egress : dst={dst_host}:{dst_port} policy={} escaper={} ({}) dialed={}",
+                    "{indent}  Egress : dst={dst_host}:{dst_port} policy={} escaper={} ({}) dialed={} mitm={}",
                     policy.as_deref().unwrap_or("-"),
                     escaper.as_deref().unwrap_or("-"),
                     escaper_kind.as_deref().unwrap_or("-"),
-                    dialed_addr.as_deref().unwrap_or("-")
+                    dialed_addr.as_deref().unwrap_or("-"),
+                    if *mitm_decrypted { "decrypted" } else { "passthrough" }
                 );
                 if !dns_resolved_ips.is_empty() {
                     println!("{indent}    dns_ips=[{}]", dns_resolved_ips.join(", "));

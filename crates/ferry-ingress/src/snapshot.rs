@@ -231,7 +231,7 @@ impl CompiledIngressSnapshot {
         let singleflight = Singleflight::new();
 
         let has_static_certs = !cfg.certificates.is_empty();
-        let auto_tls_listeners: Vec<String> = cfg
+        let mut auto_tls_listeners: Vec<String> = cfg
             .listeners
             .iter()
             .filter(|(_, lcfg)| {
@@ -239,6 +239,9 @@ impl CompiledIngressSnapshot {
             })
             .map(|(lname, _)| lname.clone())
             .collect();
+        if cfg.egress.mitm.enabled {
+            auto_tls_listeners.push("egress:mitm".to_string());
+        }
 
         let auto_tls = if !auto_tls_listeners.is_empty() {
             let mut collected_sans = cfg.tls.extra_sans.clone();
@@ -260,7 +263,7 @@ impl CompiledIngressSnapshot {
                 ca_fp = ?rt.status().ca_fingerprint_sha256,
                 sans = ?rt.status().default_sans,
                 listeners = ?rt.status().https_listeners,
-                "zero-config Auto-TLS initialized for HTTPS ingress listeners"
+                "zero-config Auto-TLS / LocalRootCa initialized"
             );
             Some(rt)
         } else {

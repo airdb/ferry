@@ -1,3 +1,4 @@
+use crate::mitm::{CompiledEgressMitm, MitmDecision};
 use arc_swap::ArcSwap;
 use ferry_audit::AuditEngine;
 use ferry_config::validate::parse_cidr_or_ip;
@@ -8,6 +9,7 @@ use ferry_expr::Condition;
 use ferry_mirror::{CompiledMirrorRule, MirrorFanout, MirrorRuleSpec, MirrorTarget};
 use ferry_plugin::{build_plugin_with_runtime, HttpPlugin};
 use ferry_router::{country_to_region, DomainMatcher, GeoResolver, MatchOutcome, TraceStep};
+use ferry_tls::AutoTlsRuntime;
 use ferry_trace::{XRayVerifier, DEFAULT_XRAY_CLOCK_SKEW_SECS};
 use http::HeaderMap;
 use serde::{Deserialize, Serialize};
@@ -43,6 +45,7 @@ pub struct EgressSimulateResult {
     pub escaper: Option<String>,
     pub block_private_ips: bool,
     pub ssrf_blocked: bool,
+    pub mitm_action: String,
     pub plugins: Vec<String>,
     pub reason: String,
     pub trace: Vec<TraceStep>,
@@ -69,6 +72,7 @@ pub struct CompiledEgressPolicy {
     pub name: String,
     pub listener: String,
     pub priority: i32,
+    pub mitm: Option<bool>,
     pub allow_domains: Vec<String>,
     pub deny_domains: Vec<String>,
     allow_matcher: DomainMatcher<()>,
@@ -91,6 +95,8 @@ pub struct CompiledEgressPolicy {
 pub struct CompiledEgressSnapshot {
     pub node_name: String,
     pub fingerprint_cfg: ferry_config::FingerprintConfig,
+    pub mitm: Arc<CompiledEgressMitm>,
+    pub auto_tls: Option<Arc<AutoTlsRuntime>>,
     pub geo_resolver: GeoResolver,
     pub listeners: BTreeMap<String, Arc<CompiledEgressListener>>,
     pub policies_by_listener: BTreeMap<String, Vec<Arc<CompiledEgressPolicy>>>,
@@ -109,6 +115,30 @@ impl CompiledEgressSnapshot {
         posture: Arc<AtomicPosture>,
         audit: Option<Arc<ArcSwap<AuditEngine>>>,
     ) -> Result<Self, ProxyError> {
+        Self::compile_with_full_runtime(cfg, posture, audit, None)
+    }
+
+    pub fn compile_with_full_runtime(
+        cfg: &FerryConfig,
+        posture: Arc<AtomicPosture>,
+        audit: Option<Arc<ArcSwap<AuditEngine>>>,
+        shared_auto_tls: Option<Arc<AutoTlsRuntime>>,
+    ) -> Result<Self, ProxyError> {
+        let mitm = Arc::new(CompiledEgressMitm::compile(&cfg.egress.mitm)?);
+        let auto_tls = match shared_auto_tls {
+            Some(rt) => Some(rt),
+            None if cfg.egress.mitm.enabled => {
+                let mut sans = cfg.tls.extra_sans.clone();
+                sans.extend(cfg.egress.mitm.mitm_domains.iter().cloned());
+                Some(AutoTlsRuntime::build(
+                    &cfg.basic.name,
+                    &cfg.tls,
+                    &sans,
+                    vec!["egress:mitm".to_string()],
+                )?)
+            }
+            None => None,
+        };
         let resolved_hmac = match &cfg.trace.hmac_secret {
             Some(raw) => Some(resolve_secret(raw)?.into_bytes()),
             None => None,
@@ -179,15 +209,6 @@ impl CompiledEgressSnapshot {
                 }
             }
 
-            let mut allow_matcher = DomainMatcher::with_wildcard_apex();
-            for d in &pol.allow_domains {
-                allow_matcher.insert(d, ());
-            }
-            let mut deny_matcher = DomainMatcher::with_wildcard_apex();
-            for d in &pol.deny_domains {
-                deny_matcher.insert(d, ());
-            }
-
             let mut mirror_rules = Vec::new();
             for mcfg in pol.all_mirrors() {
                 if let Some(ep) = mcfg.endpoint.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -211,51 +232,69 @@ impl CompiledEgressSnapshot {
             }
             let mirror_fanout = MirrorFanout::new(mirror_rules);
 
-            policies_by_listener
-                .entry(pol.listener.clone())
-                .or_default()
-                .push(Arc::new(CompiledEgressPolicy {
-                    name: name.clone(),
-                    listener: pol.listener.clone(),
-                    priority: pol.priority,
-                    allow_domains: pol
-                        .allow_domains
-                        .iter()
-                        .map(|d| d.to_ascii_lowercase())
-                        .collect(),
-                    deny_domains: pol
-                        .deny_domains
-                        .iter()
-                        .map(|d| d.to_ascii_lowercase())
-                        .collect(),
-                    allow_matcher,
-                    deny_matcher,
-                    allow_ports: pol.allow_ports.clone(),
-                    block_private_ips: pol.block_private_ips,
-                    countries: pol
-                        .countries
-                        .iter()
-                        .map(|c| c.to_ascii_uppercase())
-                        .collect(),
-                    exclude_countries: pol
-                        .exclude_countries
-                        .iter()
-                        .map(|c| c.to_ascii_uppercase())
-                        .collect(),
-                    regions: pol
-                        .regions
-                        .iter()
-                        .map(|r| r.to_ascii_uppercase())
-                        .collect(),
-                    users: pol.users.clone(),
-                    groups: pol.groups.clone(),
-                    condition,
-                    plugins,
-                    plugin_names: pol.plugins.clone(),
-                    escaper_name: pol.escaper.clone(),
-                    escaper: Arc::clone(escaper),
-                    mirror_fanout,
-                }));
+            let target_listeners = pol.target_listeners(&cfg.egress.listeners);
+            let allow_domains_norm: Vec<String> = pol
+                .allow_domains
+                .iter()
+                .map(|d| d.to_ascii_lowercase())
+                .collect();
+            let deny_domains_norm: Vec<String> = pol
+                .deny_domains
+                .iter()
+                .map(|d| d.to_ascii_lowercase())
+                .collect();
+            let countries_norm: Vec<String> = pol
+                .countries
+                .iter()
+                .map(|c| c.to_ascii_uppercase())
+                .collect();
+            let exclude_countries_norm: Vec<String> = pol
+                .exclude_countries
+                .iter()
+                .map(|c| c.to_ascii_uppercase())
+                .collect();
+            let regions_norm: Vec<String> = pol
+                .regions
+                .iter()
+                .map(|r| r.to_ascii_uppercase())
+                .collect();
+
+            for tl in target_listeners {
+                let mut a_m = DomainMatcher::with_wildcard_apex();
+                for d in &pol.allow_domains {
+                    a_m.insert(d, ());
+                }
+                let mut d_m = DomainMatcher::with_wildcard_apex();
+                for d in &pol.deny_domains {
+                    d_m.insert(d, ());
+                }
+                policies_by_listener
+                    .entry(tl.clone())
+                    .or_default()
+                    .push(Arc::new(CompiledEgressPolicy {
+                        name: name.clone(),
+                        listener: tl,
+                        priority: pol.priority,
+                        mitm: pol.mitm,
+                        allow_domains: allow_domains_norm.clone(),
+                        deny_domains: deny_domains_norm.clone(),
+                        allow_matcher: a_m,
+                        deny_matcher: d_m,
+                        allow_ports: pol.allow_ports.clone(),
+                        block_private_ips: pol.block_private_ips,
+                        countries: countries_norm.clone(),
+                        exclude_countries: exclude_countries_norm.clone(),
+                        regions: regions_norm.clone(),
+                        users: pol.users.clone(),
+                        groups: pol.groups.clone(),
+                        condition: condition.clone(),
+                        plugins: plugins.clone(),
+                        plugin_names: pol.plugins.clone(),
+                        escaper_name: pol.escaper.clone(),
+                        escaper: Arc::clone(escaper),
+                        mirror_fanout: mirror_fanout.clone(),
+                    }));
+            }
         }
 
         for list in policies_by_listener.values_mut() {
@@ -284,6 +323,7 @@ impl CompiledEgressSnapshot {
                     name: "default_allow_all".into(),
                     listener: lname.clone(),
                     priority: 0,
+                    mitm: None,
                     allow_domains: vec!["*".into()],
                     deny_domains: vec![],
                     allow_matcher,
@@ -308,6 +348,8 @@ impl CompiledEgressSnapshot {
         Ok(Self {
             node_name: cfg.basic.name.clone(),
             fingerprint_cfg: cfg.fingerprint.clone(),
+            mitm,
+            auto_tls,
             geo_resolver,
             listeners,
             policies_by_listener,
@@ -483,6 +525,11 @@ impl CompiledEgressSnapshot {
                         .unwrap_or(false);
                 let escaper_denied = matches!(pol.escaper.as_ref(), EgressEscaper::Deny { .. });
                 let allowed = !ssrf_blocked && !escaper_denied;
+                let mitm_decision = if allowed {
+                    self.mitm.decide(clean_dst_host, pol.mitm)
+                } else {
+                    MitmDecision::Passthrough
+                };
                 let reason = if ssrf_blocked {
                     format!(
                         "Blocked by anti-SSRF: '{}' is a private/loopback/metadata IP",
@@ -492,8 +539,10 @@ impl CompiledEgressSnapshot {
                     format!("Denied by escaper '{}'", pol.escaper_name)
                 } else {
                     format!(
-                        "Allowed by policy '{}' -> escaper '{}'",
-                        pol.name, pol.escaper_name
+                        "Allowed by policy '{}' -> escaper '{}' (mitm={})",
+                        pol.name,
+                        pol.escaper_name,
+                        mitm_decision.as_str()
                     )
                 };
                 EgressSimulateResult {
@@ -507,6 +556,7 @@ impl CompiledEgressSnapshot {
                     escaper: Some(pol.escaper_name.clone()),
                     block_private_ips: pol.block_private_ips,
                     ssrf_blocked,
+                    mitm_action: mitm_decision.as_str().to_string(),
                     plugins: pol.plugin_names.clone(),
                     reason,
                     trace,
@@ -523,6 +573,7 @@ impl CompiledEgressSnapshot {
                 escaper: None,
                 block_private_ips: true,
                 ssrf_blocked: false,
+                mitm_action: MitmDecision::Passthrough.as_str().to_string(),
                 plugins: vec![],
                 reason: err.to_string(),
                 trace,

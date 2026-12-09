@@ -411,8 +411,71 @@ pub struct IngressSection {
     pub certificates: BTreeMap<String, CertificateConfig>,
 }
 
+pub const DEFAULT_MITM_BYPASS_DOMAINS: &[&str] = &[
+    "apple.com",
+    "*.apple.com",
+    "icloud.com",
+    "*.icloud.com",
+    "mzstatic.com",
+    "*.mzstatic.com",
+    "cdn-apple.com",
+    "*.cdn-apple.com",
+    "aaplimg.com",
+    "*.aaplimg.com",
+    "apple-cloudkit.com",
+    "*.apple-cloudkit.com",
+];
+
+fn default_mitm_bypass_domains() -> Vec<String> {
+    DEFAULT_MITM_BYPASS_DOMAINS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EgressMitmConfig {
+    /// Master switch for domain-selective HTTPS MITM decryption & Prompt DLP (default `false` -> 100% L4 ciphertext pass-through)
+    #[serde(default)]
+    pub enabled: bool,
+    /// Explicit domain allowlist for HTTPS decryption (e.g. `["api.openai.com", "api.anthropic.com"]`)
+    #[serde(default)]
+    pub mitm_domains: Vec<String>,
+    /// Hard certificate-pinning bypass list evaluated BEFORE `mitm_domains`
+    #[serde(default = "default_mitm_bypass_domains")]
+    pub bypass_domains: Vec<String>,
+    /// Always keep Apple core certificate-pinning domains protected even when custom `bypass_domains` is configured (default `true`)
+    #[serde(default = "default_true")]
+    pub protect_apple_services: bool,
+    /// Optional custom CA PEM bundle path for verifying upstream origin certificates during MITM re-encryption
+    #[serde(default)]
+    pub upstream_ca_path: Option<String>,
+    /// Development/test escape hatch to skip upstream origin certificate verification (default `false` — production strictly verifies!)
+    #[serde(default)]
+    pub upstream_insecure_skip_verify: bool,
+    /// Client/upstream TLS handshake timeout in seconds for MITM tunnels (default `10`)
+    #[serde(default = "default_10")]
+    pub handshake_timeout_secs: u64,
+}
+
+impl Default for EgressMitmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mitm_domains: Vec::new(),
+            bypass_domains: default_mitm_bypass_domains(),
+            protect_apple_services: true,
+            upstream_ca_path: None,
+            upstream_insecure_skip_verify: false,
+            handshake_timeout_secs: 10,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EgressSection {
+    #[serde(default)]
+    pub mitm: EgressMitmConfig,
     #[serde(default)]
     pub listeners: BTreeMap<String, EgressListenerConfig>,
     #[serde(default)]
@@ -444,9 +507,15 @@ pub struct EgressListenerConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EgressPolicyConfig {
+    #[serde(default)]
     pub listener: String,
     #[serde(default)]
+    pub listeners: Vec<String>,
+    #[serde(default)]
     pub priority: i32,
+    /// Optional per-policy MITM override (`Some(false)` forces L4 passthrough; `Some(true)` opts matched domains into MITM subject to `bypass_domains`)
+    #[serde(default)]
+    pub mitm: Option<bool>,
     /// Target domain/IP allowlist (exact, `*.domain.com`, or `*` for any IPv4/IPv6/domain; default `["*"]`)
     #[serde(default = "default_egress_allow_domains")]
     pub allow_domains: Vec<String>,
@@ -486,6 +555,30 @@ pub struct EgressPolicyConfig {
 }
 
 impl EgressPolicyConfig {
+    pub fn target_listeners(
+        &self,
+        all_egress_listeners: &BTreeMap<String, EgressListenerConfig>,
+    ) -> Vec<String> {
+        if !self.listeners.is_empty() {
+            if self.listeners.iter().any(|l| l.trim() == "*") {
+                return all_egress_listeners.keys().cloned().collect();
+            }
+            let mut dedup = Vec::with_capacity(self.listeners.len());
+            for l in &self.listeners {
+                let t = l.trim();
+                if !t.is_empty() && !dedup.iter().any(|x| x == t) {
+                    dedup.push(t.to_string());
+                }
+            }
+            return dedup;
+        }
+        let single = self.listener.trim();
+        if single.is_empty() || single == "*" {
+            return all_egress_listeners.keys().cloned().collect();
+        }
+        vec![single.to_string()]
+    }
+
     pub fn all_mirrors(&self) -> Vec<&MirrorConfig> {
         let mut out: Vec<&MirrorConfig> = self.mirror.iter().collect();
         out.extend(self.mirrors.iter());

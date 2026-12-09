@@ -146,6 +146,8 @@ pub enum DomainTraceDetail {
         ssrf_blocked_ip: Option<String>,
         dialed_addr: Option<String>,
         tunnel_mode: bool,
+        #[serde(default)]
+        mitm_decrypted: bool,
         close_reason: Option<String>,
         parent_proxy_status: Option<String>,
         parent_server_timing: Option<String>,
@@ -609,6 +611,7 @@ mod tests {
                     ssrf_blocked_ip: None,
                     dialed_addr: None,
                     tunnel_mode: true,
+                    mitm_decrypted: false,
                     close_reason: None,
                     parent_proxy_status: None,
                     parent_server_timing: None,

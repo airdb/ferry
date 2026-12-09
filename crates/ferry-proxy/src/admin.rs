@@ -282,6 +282,7 @@ pub async fn handle_admin_request(
         }
         (Method::GET, "/api/tls/status") => {
             let snap = engine.snapshot();
+            let esnap = engine.egress_snapshot();
             if let Some(rt) = &snap.auto_tls {
                 let mut val = serde_json::to_value(rt.status()).unwrap_or_default();
                 if let Some(obj) = val.as_object_mut() {
@@ -292,6 +293,18 @@ pub async fn handle_admin_request(
                     obj.insert(
                         "certificates".into(),
                         serde_json::to_value(&snap.tls_inventory.certificates).unwrap_or_default(),
+                    );
+                    obj.insert(
+                        "egress_mitm_enabled".into(),
+                        serde_json::json!(esnap.mitm.enabled),
+                    );
+                    obj.insert(
+                        "egress_mitm_domains".into(),
+                        serde_json::json!(esnap.mitm.mitm_domains),
+                    );
+                    obj.insert(
+                        "egress_bypass_domains".into(),
+                        serde_json::json!(esnap.mitm.effective_bypass_domains),
                     );
                 }
                 json_response(StatusCode::OK, &val)
@@ -1427,7 +1440,7 @@ const DASHBOARD_HTML: &str = r##"<!doctype html>
         <tr style="cursor:pointer" onclick="inspectTrace(${idx})">
           <td><div>${(t.timestamp||'').slice(11,23)}</div><div style="font-size:11px;color:var(--muted)">hop=${t.hop} · ${t.node_id}</div></td>
           <td><span class="badge ${t.direction==='egress'?'purple':'info'}">${t.direction}</span></td>
-          <td><div><code>${t.method}</code> ${t.host}${t.direction==='ingress'?t.path:''}</div><div style="font-size:11px;color:var(--muted)">req=${t.request_id} · ip=${t.client_ip}</div></td>
+          <td><div><code>${t.method}</code> ${t.host}${(t.direction==='ingress'||(t.path&&t.path.startsWith('/')))?t.path:''}${t.domain_detail&&t.domain_detail.mitm_decrypted?' <span class="badge warn">MITM</span>':''}</div><div style="font-size:11px;color:var(--muted)">req=${t.request_id} · ip=${t.client_ip}</div></td>
           <td><span class="badge ${t.status>=400?'err':'ok'}">${t.status}</span><div style="font-size:11px;color:var(--muted);margin-top:2px">${t.reason_code}</div></td>
           <td><strong>${t.total_ms.toFixed(2)} ms</strong></td>
         </tr>`).join('') || '<tr><td colspan="5" style="color:var(--muted)">No matching traces recorded yet.</td></tr>';

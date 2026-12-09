@@ -10,8 +10,9 @@ pub mod inspect;
 pub mod keygen;
 
 pub use acceptor::{
-    build_tls_acceptor, build_tls_acceptor_with_auto, extract_peer_cert_identity, AutoTlsRuntime,
-    AutoTlsStatus, PeerCertIdentity, TlsInventory, MAX_DYNAMIC_SNI_CACHE,
+    build_mitm_tls_acceptor, build_tls_acceptor, build_tls_acceptor_with_auto,
+    extract_peer_cert_identity, AutoTlsRuntime, AutoTlsStatus, PeerCertIdentity, TlsInventory,
+    MAX_DYNAMIC_SNI_CACHE,
 };
 pub use connector::{UpstreamTlsConnector, UpstreamTlsSpec};
 pub use inspect::{

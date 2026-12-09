@@ -23,6 +23,10 @@ impl<S> PrefixedStream<S> {
         }
     }
 
+    pub fn prefix(&self) -> &[u8] {
+        &self.prefix
+    }
+
     pub fn into_inner(self) -> S {
         self.inner
     }
