@@ -276,8 +276,74 @@ pub async fn handle_admin_request(
                     "conn_pool": pool_stats,
                     "conn_stats": engine.conn_manager().stats(),
                     "fingerprint_stats": engine.fp_hub().snapshot(5),
+                    "auto_tls_enabled": snap.auto_tls.is_some(),
                 }),
             )
+        }
+        (Method::GET, "/api/tls/status") => {
+            let snap = engine.snapshot();
+            if let Some(rt) = &snap.auto_tls {
+                let mut val = serde_json::to_value(rt.status()).unwrap_or_default();
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "static_certificates".into(),
+                        serde_json::json!(snap.config.certificates.len()),
+                    );
+                    obj.insert(
+                        "certificates".into(),
+                        serde_json::to_value(&snap.tls_inventory.certificates).unwrap_or_default(),
+                    );
+                }
+                json_response(StatusCode::OK, &val)
+            } else {
+                let tls_listeners: Vec<String> = snap
+                    .config
+                    .listeners
+                    .iter()
+                    .filter(|(_, l)| l.tls)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                json_response(
+                    StatusCode::OK,
+                    &serde_json::json!({
+                        "enabled": false,
+                        "auto_mode": snap.config.tls.auto_mode,
+                        "on_demand_sni": false,
+                        "ca_subject": null,
+                        "ca_fingerprint_sha256": null,
+                        "ca_persisted_path": null,
+                        "default_sans": [],
+                        "cached_sni_count": 0,
+                        "https_listeners": tls_listeners,
+                        "static_certificates": snap.config.certificates.len(),
+                        "certificates": snap.tls_inventory.certificates,
+                    }),
+                )
+            }
+        }
+        (Method::GET, "/api/tls/ca.crt") => {
+            let snap = engine.snapshot();
+            if let Some(pem) = snap.auto_tls.as_ref().and_then(|rt| rt.ca_cert_pem()) {
+                let mut resp = Response::new(full_box(pem.to_string()));
+                *resp.status_mut() = StatusCode::OK;
+                resp.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/x-x509-ca-cert; charset=utf-8"),
+                );
+                resp.headers_mut().insert(
+                    header::CONTENT_DISPOSITION,
+                    HeaderValue::from_static("inline; filename=\"ferry-local-ca.crt\""),
+                );
+                resp
+            } else {
+                json_response(
+                    StatusCode::NOT_FOUND,
+                    &serde_json::json!({
+                        "error": "local_root_ca_unavailable",
+                        "detail": "no Local Root CA is active (enable a tls=true listener with [tls] auto_mode = \"local_ca\")"
+                    }),
+                )
+            }
         }
         (Method::GET, "/api/fingerprints/stats") => {
             let qp = parse_query_params(&query_str);
@@ -483,6 +549,7 @@ pub async fn handle_admin_request(
             prom.push_str(&engine.fp_hub().render_prometheus());
             prom.push_str(&engine.recorder().render_prometheus());
             prom.push_str(&engine.l4_streams().render_prometheus());
+            prom.push_str(&engine.snapshot().tls_inventory.render_prometheus());
             let posture = engine.posture().get();
             prom.push_str("# HELP ferry_security_posture Active security posture (0=normal, 1=alert, 2=wartime, 3=lockdown)\n");
             prom.push_str("# TYPE ferry_security_posture gauge\n");

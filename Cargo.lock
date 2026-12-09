@@ -454,6 +454,7 @@ dependencies = [
  "ferry-config",
  "ferry-conn",
  "ferry-proxy",
+ "ferry-tls",
  "ferry-trace",
  "serde_json",
 ]
@@ -552,6 +553,7 @@ dependencies = [
  "ferry-mirror",
  "ferry-plugin",
  "ferry-router",
+ "ferry-tls",
  "ferry-trace",
  "ferry-transport",
  "ferry-upstream",
@@ -642,9 +644,12 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "toml",
  "tracing",
  "zstd",
@@ -670,6 +675,28 @@ dependencies = [
  "http",
  "ipnet",
  "serde",
+]
+
+[[package]]
+name = "ferry-tls"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "dashmap",
+ "ferry-config",
+ "ferry-core",
+ "ferry-router",
+ "parking_lot",
+ "ring",
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "sha2",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]
@@ -708,11 +735,8 @@ dependencies = [
  "hyper-util",
  "ipnet",
  "parking_lot",
- "rustls",
- "rustls-pemfile",
  "serde",
  "tokio",
- "tokio-rustls",
  "toml",
  "tracing",
 ]
@@ -724,6 +748,7 @@ dependencies = [
  "bytes",
  "ferry-config",
  "ferry-core",
+ "ferry-tls",
  "http",
  "parking_lot",
  "rand",

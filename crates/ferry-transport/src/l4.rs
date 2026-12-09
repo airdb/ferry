@@ -1,6 +1,6 @@
 use dashmap::DashMap;
 use ferry_config::validate::parse_cidr_or_ip;
-use ferry_config::{FerryConfig, RetryConfig, UpstreamPoolConfig};
+use ferry_config::{FerryConfig, UpstreamPoolConfig};
 use ferry_conn::{
     relay_bidirectional_managed_with_sniff, ConnManager, ConnProtocol, RegisterConnSpec,
     TrackedConn,
@@ -161,15 +161,9 @@ impl L4StreamManager {
             } else {
                 let inline_cfg = UpstreamPoolConfig {
                     lb: "swrr".into(),
-                    consistent_hash_key: None,
-                    failover_order: vec![],
-                    scheme: protocol.as_str().into(),
-                    slow_start_secs: 0,
-                    retry: RetryConfig::default(),
-                    health_check: None,
+                    scheme: "http".into(),
                     targets: scfg.targets.clone(),
-                    gslb: BTreeMap::new(),
-                    subclusters: BTreeMap::new(),
+                    ..Default::default()
                 };
                 let p = Arc::new(UpstreamPool::new(name, &inline_cfg)?);
                 (format!("inline({})", scfg.targets.len()), p)

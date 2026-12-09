@@ -12,8 +12,8 @@ use ferry_plugin::{build_plugin_with_runtime, HttpPlugin};
 use ferry_router::{
     country_to_region, CidrMatcher, DomainMatcher, GeoResolver, MatchOutcome, PathRouter, TraceStep,
 };
+use ferry_tls::{build_tls_acceptor_with_auto, AutoTlsRuntime, TlsInventory};
 use ferry_trace::{XRayVerifier, DEFAULT_XRAY_CLOCK_SKEW_SECS};
-use ferry_transport::build_tls_acceptor;
 use ferry_upstream::Upstream;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -73,6 +73,8 @@ pub struct CompiledIngressSnapshot {
     pub caches: BTreeMap<String, Arc<TieredCache>>,
     pub singleflight: Arc<Singleflight>,
     pub tls_acceptors: BTreeMap<String, TlsAcceptor>,
+    pub auto_tls: Option<Arc<AutoTlsRuntime>>,
+    pub tls_inventory: TlsInventory,
     pub xray_verifier: XRayVerifier,
     pub max_hops: u32,
 }
@@ -228,12 +230,60 @@ impl CompiledIngressSnapshot {
         }
         let singleflight = Singleflight::new();
 
+        let has_static_certs = !cfg.certificates.is_empty();
+        let auto_tls_listeners: Vec<String> = cfg
+            .listeners
+            .iter()
+            .filter(|(_, lcfg)| {
+                lcfg.effective_auto_tls(has_static_certs, &cfg.tls.auto_mode)
+            })
+            .map(|(lname, _)| lname.clone())
+            .collect();
+
+        let auto_tls = if !auto_tls_listeners.is_empty() {
+            let mut collected_sans = cfg.tls.extra_sans.clone();
+            for t in cfg.tenants.values() {
+                collected_sans.extend(t.hosts.iter().cloned());
+                collected_sans.extend(t.vips.iter().cloned());
+            }
+            for r in cfg.routes.values() {
+                collected_sans.extend(r.hosts.iter().cloned());
+            }
+            let rt = AutoTlsRuntime::build(
+                &cfg.basic.name,
+                &cfg.tls,
+                &collected_sans,
+                auto_tls_listeners,
+            )?;
+            tracing::info!(
+                auto_mode = %cfg.tls.auto_mode,
+                ca_fp = ?rt.status().ca_fingerprint_sha256,
+                sans = ?rt.status().default_sans,
+                listeners = ?rt.status().https_listeners,
+                "zero-config Auto-TLS initialized for HTTPS ingress listeners"
+            );
+            Some(rt)
+        } else {
+            None
+        };
+
         let mut tls_acceptors = BTreeMap::new();
         for (lname, lcfg) in &cfg.listeners {
             if lcfg.tls {
-                tls_acceptors.insert(lname.clone(), build_tls_acceptor(lcfg, &cfg.certificates)?);
+                let listener_auto = if lcfg.effective_auto_tls(has_static_certs, &cfg.tls.auto_mode)
+                {
+                    auto_tls.clone()
+                } else {
+                    None
+                };
+                tls_acceptors.insert(
+                    lname.clone(),
+                    build_tls_acceptor_with_auto(lcfg, &cfg.certificates, listener_auto)?,
+                );
             }
         }
+
+        let tls_inventory = TlsInventory::build(&cfg.certificates, auto_tls.as_deref());
 
         let mut routes_by_listener: BTreeMap<String, Vec<Arc<CompiledRoute>>> = BTreeMap::new();
         for (rname, rcfg) in &cfg.routes {
@@ -293,50 +343,51 @@ impl CompiledIngressSnapshot {
                 .as_ref()
                 .and_then(|c| caches.get(&c.storage).map(|store| (c.clone(), Arc::clone(store))));
 
-            let mut host_matcher = DomainMatcher::new();
-            for h in &rcfg.hosts {
-                host_matcher.insert(h, ());
+            for target_ln in rcfg.target_listeners(&cfg.listeners) {
+                let mut host_matcher = DomainMatcher::new();
+                for h in &rcfg.hosts {
+                    host_matcher.insert(h, ());
+                }
+                routes_by_listener
+                    .entry(target_ln.clone())
+                    .or_default()
+                    .push(Arc::new(CompiledRoute {
+                        name: rname.clone(),
+                        listener: target_ln,
+                        tenant: rcfg.tenant.clone(),
+                        hosts: rcfg.hosts.iter().map(|h| h.to_ascii_lowercase()).collect(),
+                        host_matcher,
+                        path_exact: rcfg.path_exact.clone(),
+                        path_prefix: rcfg.path_prefix.clone(),
+                        priority: rcfg.priority,
+                        countries: rcfg
+                            .countries
+                            .iter()
+                            .map(|c| c.to_ascii_uppercase())
+                            .collect(),
+                        exclude_countries: rcfg
+                            .exclude_countries
+                            .iter()
+                            .map(|c| c.to_ascii_uppercase())
+                            .collect(),
+                        regions: rcfg
+                            .regions
+                            .iter()
+                            .map(|r| r.to_ascii_uppercase())
+                            .collect(),
+                        users: rcfg.users.clone(),
+                        groups: rcfg.groups.clone(),
+                        condition: condition.clone(),
+                        buffering: rcfg.buffering,
+                        plugin_names: rcfg.plugins.clone(),
+                        plugins: plugins.clone(),
+                        upstream_name: rcfg.upstream.clone(),
+                        upstream: upstream.clone(),
+                        cache: cache.clone(),
+                        mirror_fanout: mirror_fanout.clone(),
+                        fallback: rcfg.fallback.clone(),
+                    }));
             }
-
-            routes_by_listener
-                .entry(rcfg.listener.clone())
-                .or_default()
-                .push(Arc::new(CompiledRoute {
-                    name: rname.clone(),
-                    listener: rcfg.listener.clone(),
-                    tenant: rcfg.tenant.clone(),
-                    hosts: rcfg.hosts.iter().map(|h| h.to_ascii_lowercase()).collect(),
-                    host_matcher,
-                    path_exact: rcfg.path_exact.clone(),
-                    path_prefix: rcfg.path_prefix.clone(),
-                    priority: rcfg.priority,
-                    countries: rcfg
-                        .countries
-                        .iter()
-                        .map(|c| c.to_ascii_uppercase())
-                        .collect(),
-                    exclude_countries: rcfg
-                        .exclude_countries
-                        .iter()
-                        .map(|c| c.to_ascii_uppercase())
-                        .collect(),
-                    regions: rcfg
-                        .regions
-                        .iter()
-                        .map(|r| r.to_ascii_uppercase())
-                        .collect(),
-                    users: rcfg.users.clone(),
-                    groups: rcfg.groups.clone(),
-                    condition,
-                    buffering: rcfg.buffering,
-                    plugin_names: rcfg.plugins.clone(),
-                    plugins,
-                    upstream_name: rcfg.upstream.clone(),
-                    upstream,
-                    cache,
-                    mirror_fanout,
-                    fallback: rcfg.fallback.clone(),
-                }));
         }
 
         // Deterministic sort + build per-listener PathRouter fast index
@@ -383,6 +434,8 @@ impl CompiledIngressSnapshot {
             caches,
             singleflight,
             tls_acceptors,
+            auto_tls,
+            tls_inventory,
             xray_verifier,
             max_hops,
         })

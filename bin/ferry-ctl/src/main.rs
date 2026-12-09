@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use ferry_config::{resolve_secret, FileConfigStore};
 use ferry_conn::{KillFilter, LiveConnSnapshot};
 use ferry_proxy::{CompiledSnapshot, SimulateRequest};
+use ferry_tls::{inspect_pem_file, normalize_san_list, LocalRootCa};
 use ferry_trace::{sign_xray_token_with_level, DomainTraceDetail, RequestTrace};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -143,6 +144,53 @@ enum Commands {
     Fp {
         #[command(subcommand)]
         action: FpCommands,
+    },
+    /// Inspect Zero-Config Auto-TLS status, export the live Local Root CA, or offline-mint PEM certificates
+    Cert {
+        #[command(subcommand)]
+        action: CertCommands,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum CertCommands {
+    /// Inspect active Auto-TLS mode, Local Root CA fingerprint, covered SANs, and HTTPS listeners
+    Status {
+        #[arg(long, default_value = "127.0.0.1:9090")]
+        admin: String,
+        #[arg(long)]
+        admin_token: Option<String>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Export the running node's Local Root CA (`ferry-local-ca.crt`) and print OS/curl trust instructions
+    ExportCa {
+        #[arg(long, default_value = "127.0.0.1:9090")]
+        admin: String,
+        #[arg(long)]
+        admin_token: Option<String>,
+        /// Output PEM path (omit or pass `-` to print to stdout)
+        #[arg(short = 'o', long = "out", default_value = "ferry-local-ca.crt")]
+        out: String,
+    },
+    /// Offline-generate a Local Root CA + leaf TLS server PEM pair on disk (zero `openssl` dependency!)
+    Init {
+        /// Output directory for `ferry-local-ca.crt`, `ferry-local-ca.key`, `server.crt`, `server.key`
+        #[arg(long, default_value = "./certs")]
+        dir: PathBuf,
+        /// Repeatable domain or IP SANs (automatically includes `localhost`, `127.0.0.1`, `::1`)
+        #[arg(short = 'd', long = "domain")]
+        domains: Vec<String>,
+        /// Node label embedded in Root CA Common Name
+        #[arg(long, default_value = "ferry-local")]
+        name: String,
+    },
+    /// Offline-inspect any X.509 PEM/DER certificate file (CN, Issuer, SANs, SHA-256, days remaining; zero `openssl` dependency)
+    Inspect {
+        /// Path to `.crt` / `.pem` / `.der` file
+        path: PathBuf,
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 
@@ -413,6 +461,9 @@ fn main() -> Result<()> {
         }
         Commands::Fp { action } => {
             run_fp_cli(action)?;
+        }
+        Commands::Cert { action } => {
+            run_cert_cli(action)?;
         }
     }
     Ok(())
@@ -1371,6 +1422,174 @@ fn run_tap_cli(
                     break;
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+fn run_cert_cli(action: CertCommands) -> Result<()> {
+    let timeout = Duration::from_secs(3);
+    match action {
+        CertCommands::Status {
+            admin,
+            admin_token,
+            json,
+        } => {
+            let ep = normalize_admin_addr(&admin);
+            let tok = admin_token
+                .or_else(|| std::env::var("FERRY_ADMIN_TOKEN").ok())
+                .filter(|s| !s.trim().is_empty());
+            let (status, body) = http_get_json_body(&ep, "/api/tls/status", tok.as_deref(), timeout)?;
+            if status != 200 {
+                bail!("GET /api/tls/status returned HTTP {status}: {body}");
+            }
+            let val: serde_json::Value = serde_json::from_str(&body)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+                return Ok(());
+            }
+            println!("=== Ferry Zero-Config Auto-TLS & Local PKI Status ===");
+            println!(
+                "Auto-TLS Enabled    : {} (mode={})",
+                val["enabled"].as_bool().unwrap_or(false),
+                val["auto_mode"].as_str().unwrap_or("off")
+            );
+            println!(
+                "HTTPS Listeners     : {:?}",
+                val["https_listeners"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>())
+                    .unwrap_or_default()
+            );
+            println!(
+                "On-Demand SNI       : {} (cached_sni_count={})",
+                val["on_demand_sni"].as_bool().unwrap_or(false),
+                val["cached_sni_count"].as_u64().unwrap_or(0)
+            );
+            println!(
+                "Local Root CA       : {}",
+                val["ca_subject"].as_str().unwrap_or("-")
+            );
+            println!(
+                "CA SHA-256          : {}",
+                val["ca_fingerprint_sha256"].as_str().unwrap_or("-")
+            );
+            println!(
+                "CA Persisted Path   : {}",
+                val["ca_persisted_path"].as_str().unwrap_or("(in-memory ephemeral)")
+            );
+            println!(
+                "Default Leaf SANs   : {:?}",
+                val["default_sans"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>())
+                    .unwrap_or_default()
+            );
+            if let Some(certs) = val["certificates"].as_array() {
+                if !certs.is_empty() {
+                    println!("\nTracked Certificates ({}):", certs.len());
+                    println!(
+                        "  {:<26} {:<18} {:<30} {:>10}  {}",
+                        "NAME", "SOURCE", "SUBJECT_CN", "DAYS_LEFT", "NOT_AFTER_UTC"
+                    );
+                    for c in certs {
+                        let days = c["days_remaining"].as_i64().unwrap_or(0);
+                        let warn = if c["expired"].as_bool().unwrap_or(false) {
+                            " [EXPIRED]"
+                        } else if c["expiring_soon"].as_bool().unwrap_or(false) {
+                            " [EXPIRING_SOON]"
+                        } else {
+                            ""
+                        };
+                        println!(
+                            "  {:<26} {:<18} {:<30} {:>10}  {}{}",
+                            c["name"].as_str().unwrap_or("-"),
+                            c["source"].as_str().unwrap_or("-"),
+                            c["subject_cn"].as_str().unwrap_or("-"),
+                            days,
+                            c["not_after_utc"].as_str().unwrap_or("-"),
+                            warn
+                        );
+                    }
+                }
+            }
+        }
+        CertCommands::ExportCa {
+            admin,
+            admin_token,
+            out,
+        } => {
+            let ep = normalize_admin_addr(&admin);
+            let tok = admin_token
+                .or_else(|| std::env::var("FERRY_ADMIN_TOKEN").ok())
+                .filter(|s| !s.trim().is_empty());
+            let (status, pem) = http_get_json_body(&ep, "/api/tls/ca.crt", tok.as_deref(), timeout)?;
+            if status != 200 {
+                bail!("GET /api/tls/ca.crt returned HTTP {status}: {pem}");
+            }
+            if out == "-" || out.trim().is_empty() {
+                print!("{pem}");
+                return Ok(());
+            }
+            std::fs::write(&out, pem.as_bytes())?;
+            println!("Exported Ferry Local Root CA to '{out}'");
+            eprintln!("# Test HTTPS + HTTP/2 without `-k`:");
+            eprintln!("#   curl --cacert {out} -v https://127.0.0.1:8443/ping -H \"X-Ferry-Trace: 2\"");
+            eprintln!("# Trust system-wide on macOS:");
+            eprintln!("#   sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain {out}");
+            eprintln!("# Trust system-wide on Debian/Ubuntu:");
+            eprintln!("#   sudo cp {out} /usr/local/share/ca-certificates/ferry-local-ca.crt && sudo update-ca-certificates");
+        }
+        CertCommands::Init { dir, domains, name } => {
+            std::fs::create_dir_all(&dir)?;
+            let ca = LocalRootCa::load_or_create(&name, Some(&dir.to_string_lossy()))?;
+            let sans = normalize_san_list(&domains);
+            let leaf = ca.issue_leaf(&sans)?;
+
+            let server_crt = dir.join("server.crt");
+            let server_key = dir.join("server.key");
+            std::fs::write(&server_crt, leaf.cert_pem.as_bytes())?;
+            std::fs::write(&server_key, leaf.key_pem.as_bytes())?;
+
+            let ca_crt = dir.join("ferry-local-ca.crt");
+            println!(
+                "Generated ECDSA P-256 Local Root CA & Leaf Server Certificate (0 openssl dependency):"
+            );
+            println!("  Root CA Cert : {} (sha256={})", ca_crt.display(), ca.fingerprint_sha256());
+            println!("  Server Cert  : {}", server_crt.display());
+            println!("  Server Key   : {}", server_key.display());
+            println!("  Covered SANs : {:?}", leaf.sans);
+        }
+        CertCommands::Inspect { path, json } => {
+            let label = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let meta = inspect_pem_file(&label, "file", &path)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&meta)?);
+                return Ok(());
+            }
+            println!("=== X.509 Certificate Metadata ({}) ===", path.display());
+            println!("Subject CN   : {}", meta.subject_cn.as_deref().unwrap_or("-"));
+            println!("Issuer CN    : {}", meta.issuer_cn.as_deref().unwrap_or("-"));
+            println!("Is CA        : {}", meta.is_ca);
+            println!("Serial (hex) : {}", meta.serial_hex);
+            println!("Not Before   : {}", meta.not_before_utc);
+            println!(
+                "Not After    : {} ({} days remaining{})",
+                meta.not_after_utc,
+                meta.days_remaining,
+                if meta.expired {
+                    ", EXPIRED!"
+                } else if meta.expiring_soon {
+                    ", EXPIRING SOON!"
+                } else {
+                    ""
+                }
+            );
+            println!("SANs         : {:?}", meta.sans);
+            println!("SHA-256      : {}", meta.fingerprint_sha256);
         }
     }
     Ok(())

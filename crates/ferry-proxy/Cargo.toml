@@ -28,5 +28,8 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+rustls.workspace = true
+rustls-pemfile.workspace = true
+tokio-rustls.workspace = true
 toml.workspace = true
 zstd.workspace = true

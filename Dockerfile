@@ -27,6 +27,7 @@ COPY crates/ferry-fingerprint/Cargo.toml crates/ferry-fingerprint/Cargo.toml
 COPY crates/ferry-expr/Cargo.toml crates/ferry-expr/Cargo.toml
 COPY crates/ferry-router/Cargo.toml crates/ferry-router/Cargo.toml
 COPY crates/ferry-config/Cargo.toml crates/ferry-config/Cargo.toml
+COPY crates/ferry-tls/Cargo.toml crates/ferry-tls/Cargo.toml
 COPY crates/ferry-ratelimit/Cargo.toml crates/ferry-ratelimit/Cargo.toml
 COPY crates/ferry-waf/Cargo.toml crates/ferry-waf/Cargo.toml
 COPY crates/ferry-cache/Cargo.toml crates/ferry-cache/Cargo.toml
@@ -68,7 +69,7 @@ FROM airdb/rustbox AS runtime
 
 COPY --from=builder /rootfs/ /
 
-EXPOSE 8080 3128 9090
+EXPOSE 8080 8443 3128 9090
 
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
   CMD ["/usr/local/bin/ferry-ctl", "ping", "--addr", "127.0.0.1:9090", "--path", "/ping"]

@@ -15,6 +15,9 @@ pub struct FerryConfig {
     /// Multi-layer passive traffic & device fingerprinting (`ferry-fingerprint`: JA3 / JA4 / JA4H / Spoof Detection)
     #[serde(default)]
     pub fingerprint: FingerprintConfig,
+    /// Built-in Zero-Config TLS & Local Root CA settings (`ferry-transport::keygen`)
+    #[serde(default)]
+    pub tls: TlsAutoConfig,
     /// GeoIP / Country / Macro-region mapping for multinational routing (by country / region)
     #[serde(default)]
     pub geo: GeoConfig,
@@ -70,6 +73,37 @@ pub struct AdminAuthConfig {
 pub struct AdminUserConfig {
     pub password: String,
     pub role: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TlsAutoConfig {
+    /// `"local_ca"` (default: built-in Local Root CA + leaf issuer) | `"self_signed"` | `"off"`
+    #[serde(default = "default_tls_auto_mode")]
+    pub auto_mode: String,
+    /// Optional directory to persist `ferry-local-ca.crt` & `ferry-local-ca.key` across restarts
+    #[serde(default)]
+    pub storage_dir: Option<String>,
+    /// Dynamically sign leaf certificates on-demand for unseen valid SNI hostnames (bounded to 256 cached entries)
+    #[serde(default = "default_true")]
+    pub on_demand_sni: bool,
+    /// Additional SAN hostnames or IPs included on the pre-issued default leaf certificate
+    #[serde(default)]
+    pub extra_sans: Vec<String>,
+}
+
+fn default_tls_auto_mode() -> String {
+    "local_ca".into()
+}
+
+impl Default for TlsAutoConfig {
+    fn default() -> Self {
+        Self {
+            auto_mode: default_tls_auto_mode(),
+            storage_dir: None,
+            on_demand_sni: true,
+            extra_sans: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -555,11 +589,24 @@ pub struct ListenerConfig {
     pub protocols: Vec<String>,
     #[serde(default)]
     pub tls: bool,
+    /// Enable zero-config Local Root CA / self-signed certificate issuance when external PEM files are absent.
+    /// Defaults to `true` automatically when `[certificates]` is empty and `[tls] auto_mode != "off"`.
+    #[serde(default)]
+    pub auto_tls: Option<bool>,
     /// Reject TLS handshakes with unknown SNI instead of serving a default certificate (Nginx parity)
     #[serde(default = "default_true")]
     pub ssl_reject_handshake: bool,
     #[serde(default)]
     pub default_cert: Option<String>,
+    /// Minimum accepted TLS version (`"1.2"` default | `"1.3"`)
+    #[serde(default)]
+    pub tls_min_version: Option<String>,
+    /// Optional client CA PEM path for inbound mutual TLS (mTLS) verification
+    #[serde(default)]
+    pub client_ca_path: Option<String>,
+    /// Inbound client certificate auth mode: `"none"` (default) | `"optional"` | `"require"`
+    #[serde(default)]
+    pub client_auth: Option<String>,
     #[serde(default)]
     pub proxy_protocol: bool,
     #[serde(default)]
@@ -574,6 +621,16 @@ pub struct ListenerConfig {
 }
 
 impl ListenerConfig {
+    pub fn effective_auto_tls(&self, has_static_certs: bool, global_auto_mode: &str) -> bool {
+        if !self.tls || global_auto_mode.trim().eq_ignore_ascii_case("off") {
+            return false;
+        }
+        match self.auto_tls {
+            Some(explicit) => explicit,
+            None => !has_static_certs,
+        }
+    }
+
     pub fn effective_slash_mode(&self) -> &'static str {
         if let Some(raw) = &self.slash_mode {
             match raw.trim().to_ascii_lowercase().as_str() {
@@ -613,7 +670,12 @@ pub struct TenantConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteConfig {
+    /// Single listener name (or `"*"` for all ingress listeners). Optional when `listeners` is set.
+    #[serde(default)]
     pub listener: String,
+    /// Optional list of listener names (e.g. `["http_8080", "https_8443"]`) so one route serves both HTTP and HTTPS!
+    #[serde(default)]
+    pub listeners: Vec<String>,
     #[serde(default = "default_tenant")]
     pub tenant: String,
     #[serde(default)]
@@ -654,6 +716,30 @@ pub struct RouteConfig {
 }
 
 impl RouteConfig {
+    pub fn target_listeners(
+        &self,
+        all_ingress_listeners: &BTreeMap<String, ListenerConfig>,
+    ) -> Vec<String> {
+        if !self.listeners.is_empty() {
+            if self.listeners.iter().any(|l| l.trim() == "*") {
+                return all_ingress_listeners.keys().cloned().collect();
+            }
+            let mut dedup = Vec::with_capacity(self.listeners.len());
+            for l in &self.listeners {
+                let t = l.trim();
+                if !t.is_empty() && !dedup.iter().any(|x| x == t) {
+                    dedup.push(t.to_string());
+                }
+            }
+            return dedup;
+        }
+        let single = self.listener.trim();
+        if single.is_empty() || single == "*" {
+            return all_ingress_listeners.keys().cloned().collect();
+        }
+        vec![single.to_string()]
+    }
+
     pub fn all_mirrors(&self) -> Vec<&MirrorConfig> {
         let mut out: Vec<&MirrorConfig> = self.mirror.iter().collect();
         out.extend(self.mirrors.iter());
@@ -728,6 +814,21 @@ pub struct UpstreamPoolConfig {
     pub failover_order: Vec<String>,
     #[serde(default = "default_scheme")]
     pub scheme: String, // http | https
+    /// Optional explicit TLS SNI hostname override when `scheme = "https"`
+    #[serde(default)]
+    pub tls_sni: Option<String>,
+    /// Optional custom CA PEM bundle path for verifying HTTPS upstream certificates
+    #[serde(default)]
+    pub tls_ca_path: Option<String>,
+    /// Skip upstream TLS certificate verification (development / self-signed backends only)
+    #[serde(default)]
+    pub tls_insecure_skip_verify: bool,
+    /// Optional outbound mTLS client certificate PEM path
+    #[serde(default)]
+    pub tls_client_cert_path: Option<String>,
+    /// Optional outbound mTLS client private key PEM path
+    #[serde(default)]
+    pub tls_client_key_path: Option<String>,
     #[serde(default)]
     pub slow_start_secs: u64,
     #[serde(default)]
@@ -742,6 +843,28 @@ pub struct UpstreamPoolConfig {
     pub gslb: BTreeMap<String, u32>,
     #[serde(default)]
     pub subclusters: BTreeMap<String, SubClusterConfig>,
+}
+
+impl Default for UpstreamPoolConfig {
+    fn default() -> Self {
+        Self {
+            lb: default_lb(),
+            consistent_hash_key: None,
+            failover_order: Vec::new(),
+            scheme: default_scheme(),
+            tls_sni: None,
+            tls_ca_path: None,
+            tls_insecure_skip_verify: false,
+            tls_client_cert_path: None,
+            tls_client_key_path: None,
+            slow_start_secs: 0,
+            retry: RetryConfig::default(),
+            health_check: None,
+            targets: Vec::new(),
+            gslb: BTreeMap::new(),
+            subclusters: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

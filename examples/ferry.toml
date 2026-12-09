@@ -140,12 +140,28 @@ default_ttl_secs = 60
 stale_while_revalidate_secs = 30
 
 # ==============================================================================
+# ZERO-CONFIG AUTO-TLS & LOCAL ROOT CA (ferry-transport::keygen)
+# ==============================================================================
+[tls]
+# "local_ca" (built-in ECDSA P-256 Root CA + on-demand SNI leaf issuer) | "self_signed" | "off"
+auto_mode = "local_ca"
+on_demand_sni = true
+
+# ==============================================================================
 # INGRESS DOMAIN (Reverse Proxy / CDN / API Gateway -> ferry-upstream)
 # ==============================================================================
 [ingress.listeners.http_8080]
 addr = "127.0.0.1:8080"
 protocols = ["http1", "http2"]
 tls = false
+ssl_reject_handshake = true
+proxy_protocol = false
+
+[ingress.listeners.https_8443]
+addr = "127.0.0.1:8443"
+protocols = ["http1", "http2"]
+tls = true
+auto_tls = true
 ssl_reject_handshake = true
 proxy_protocol = false
 
@@ -199,14 +215,14 @@ targets = [
 ]
 
 [ingress.routes.ping]
-listener = "http_8080"
+listener = "*"
 path_exact = "/ping"
 priority = 100
 plugins = ["std_headers"]
 upstream = "ping"
 
 [ingress.routes.commerce_api_eu_gdpr]
-listener = "http_8080"
+listener = "*"
 tenant = "commerce"
 hosts = ["api.example.com"]
 path_prefix = "/v1/"
@@ -216,7 +232,7 @@ plugins = ["ip_guard", "rate_guard", "std_headers", "compliance_audit"]
 upstream = "api_pool"
 
 [ingress.routes.commerce_api_eng_vip]
-listener = "http_8080"
+listener = "*"
 tenant = "commerce"
 hosts = ["api.example.com"]
 path_prefix = "/v1/"
@@ -227,7 +243,7 @@ plugins = ["ip_guard", "rate_guard", "canary_tag", "std_headers", "compliance_au
 upstream = "api_pool"
 
 [ingress.routes.commerce_api_canary]
-listener = "http_8080"
+listener = "*"
 tenant = "commerce"
 hosts = ["api.example.com"]
 path_prefix = "/v1/"
@@ -238,7 +254,7 @@ plugins = ["ip_guard", "rate_guard", "canary_tag", "std_headers", "compliance_au
 upstream = "api_pool"
 
 [ingress.routes.commerce_api]
-listener = "http_8080"
+listener = "*"
 tenant = "commerce"
 hosts = ["api.example.com"]
 path_prefix = "/v1/"
@@ -250,7 +266,7 @@ cache = { storage = "tier_default", ttl_secs = 60, stale_while_revalidate_secs =
 fallback = { status = 503, content_type = "application/json", body = '{"error":"service degraded"}' }
 
 [ingress.routes.deception_surface]
-listener = "http_8080"
+listener = "*"
 path_prefix = "/"
 priority = 1
 plugins = ["honeypot_trap", "waf_crs"]

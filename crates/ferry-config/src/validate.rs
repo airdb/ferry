@@ -56,6 +56,17 @@ pub fn validate_config(cfg: &FerryConfig) -> Result<(), ProxyError> {
         })?;
     }
 
+    // Validate [tls]
+    if !matches!(
+        cfg.tls.auto_mode.trim().to_ascii_lowercase().as_str(),
+        "local_ca" | "self_signed" | "off"
+    ) {
+        return Err(ProxyError::Config(format!(
+            "tls.auto_mode invalid value '{}'; expected 'local_ca' | 'self_signed' | 'off'",
+            cfg.tls.auto_mode
+        )));
+    }
+
     // Validate [trace]
     for cidr in &cfg.trace.trusted_cidrs {
         parse_cidr_or_ip(cidr).map_err(|e| {
@@ -153,6 +164,34 @@ pub fn validate_config(cfg: &FerryConfig) -> Result<(), ProxyError> {
                 )));
             }
         }
+        if let Some(mv) = &l.tls_min_version {
+            if !matches!(
+                mv.trim().to_ascii_lowercase().as_str(),
+                "1.2" | "1.3" | "tls1.2" | "tls1.3"
+            ) {
+                return Err(ProxyError::Config(format!(
+                    "listener '{name}' invalid tls_min_version '{mv}'; expected '1.2' | '1.3'"
+                )));
+            }
+        }
+        if let Some(ca_mode) = &l.client_auth {
+            let norm = ca_mode.trim().to_ascii_lowercase();
+            if !matches!(norm.as_str(), "none" | "optional" | "require") {
+                return Err(ProxyError::Config(format!(
+                    "listener '{name}' invalid client_auth '{ca_mode}'; expected 'none' | 'optional' | 'require'"
+                )));
+            }
+            if matches!(norm.as_str(), "optional" | "require")
+                && l.client_ca_path
+                    .as_deref()
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true)
+            {
+                return Err(ProxyError::Config(format!(
+                    "listener '{name}' client_auth='{ca_mode}' requires a non-empty client_ca_path"
+                )));
+            }
+        }
     }
 
     for (tname, tenant) in &cfg.tenants {
@@ -181,11 +220,18 @@ pub fn validate_config(cfg: &FerryConfig) -> Result<(), ProxyError> {
     }
 
     for (rname, route) in &cfg.routes {
-        if !cfg.listeners.contains_key(&route.listener) {
+        let targets = route.target_listeners(&cfg.listeners);
+        if targets.is_empty() {
             return Err(ProxyError::Config(format!(
-                "route '{rname}' references unknown listener '{}'",
-                route.listener
+                "route '{rname}' does not match any configured ingress listener"
             )));
+        }
+        for ltarget in &targets {
+            if !cfg.listeners.contains_key(ltarget) {
+                return Err(ProxyError::Config(format!(
+                    "route '{rname}' references unknown listener '{ltarget}'"
+                )));
+            }
         }
         if route.tenant != "default" && !cfg.tenants.contains_key(&route.tenant) {
             return Err(ProxyError::Config(format!(
@@ -532,6 +578,20 @@ fn validate_upstream(name: &str, upstream: &UpstreamConfig) -> Result<(), ProxyE
                 return Err(ProxyError::Config(format!(
                     "upstream '{name}' unsupported lb '{}'",
                     pool.lb
+                )));
+            }
+            if !matches!(
+                pool.scheme.trim().to_ascii_lowercase().as_str(),
+                "http" | "https"
+            ) {
+                return Err(ProxyError::Config(format!(
+                    "upstream '{name}' unsupported scheme '{}'; expected 'http' | 'https'",
+                    pool.scheme
+                )));
+            }
+            if pool.tls_client_cert_path.is_some() != pool.tls_client_key_path.is_some() {
+                return Err(ProxyError::Config(format!(
+                    "upstream '{name}' outbound mTLS requires both tls_client_cert_path and tls_client_key_path"
                 )));
             }
             if pool.targets.is_empty() && pool.subclusters.is_empty() {

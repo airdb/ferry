@@ -10,6 +10,7 @@ use serde::Serialize;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
 pub const DEFAULT_MAX_IDLE_PER_HOST: usize = 64;
@@ -104,7 +105,21 @@ impl HttpKeepAlivePool {
         with_upgrades: bool,
     ) -> Result<SendRequest<Full<Bytes>>, ProxyError> {
         let _ = stream.set_nodelay(true);
-        let io = TokioIo::new(stream);
+        self.handshake_io(stream, target_label, with_upgrades).await
+    }
+
+    /// Perform HTTP/1.1 handshake over any async duplex stream (e.g. `TcpStream` or `TlsStream<TcpStream>`),
+    /// enabling LIFO Keep-Alive connection pooling for both HTTP and HTTPS upstreams!
+    pub async fn handshake_io<S>(
+        &self,
+        io_stream: S,
+        target_label: &str,
+        with_upgrades: bool,
+    ) -> Result<SendRequest<Full<Bytes>>, ProxyError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let io = TokioIo::new(io_stream);
         let (sender, conn) = hyper::client::conn::http1::Builder::new()
             .preserve_header_case(true)
             .handshake(io)

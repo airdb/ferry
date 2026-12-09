@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use ferry_config::{resolve_secret, HealthCheckConfig, RetryConfig, TargetConfig, UpstreamPoolConfig};
 use ferry_core::{ProxyError, RequestContext};
+use ferry_tls::{UpstreamTlsConnector, UpstreamTlsSpec};
 use parking_lot::Mutex;
 use rand::Rng;
 use std::collections::BTreeMap;
@@ -199,6 +200,7 @@ pub struct SelectedPeer {
     pub subcluster: String,
     pub instance: Arc<BackendInstance>,
     pub scheme: String,
+    pub tls_connector: Option<UpstreamTlsConnector>,
     pub model_override: Option<String>,
     pub host_override: Option<String>,
     pub api_key: Option<String>,
@@ -218,6 +220,7 @@ impl SelectedPeer {
 pub struct UpstreamPool {
     pub name: String,
     pub scheme: String,
+    pub tls_connector: Option<UpstreamTlsConnector>,
     pub algo: LbAlgorithm,
     pub failover_order: Vec<String>,
     pub hash_key: Option<String>,
@@ -290,9 +293,22 @@ impl UpstreamPool {
             gslb.insert("default".into(), 100);
         }
 
+        let tls_connector = if cfg.scheme.trim().eq_ignore_ascii_case("https") {
+            Some(UpstreamTlsConnector::build(&UpstreamTlsSpec {
+                sni_override: cfg.tls_sni.clone(),
+                ca_path: cfg.tls_ca_path.clone(),
+                insecure_skip_verify: cfg.tls_insecure_skip_verify,
+                client_cert_path: cfg.tls_client_cert_path.clone(),
+                client_key_path: cfg.tls_client_key_path.clone(),
+            })?)
+        } else {
+            None
+        };
+
         Ok(Self {
             name: name.to_string(),
             scheme: cfg.scheme.clone(),
+            tls_connector,
             algo,
             failover_order: cfg.failover_order.clone(),
             hash_key: cfg.consistent_hash_key.clone(),
@@ -325,6 +341,7 @@ impl UpstreamPool {
                 .or_else(|| sc.path_override.clone()),
             instance: inst,
             scheme: self.scheme.clone(),
+            tls_connector: self.tls_connector.clone(),
         }
     }
 
@@ -473,7 +490,18 @@ impl UpstreamPool {
                 interval.tick().await;
                 for sc in pool.subclusters.values() {
                     for inst in &sc.instances {
-                        let ok = probe_http(&inst.addr, &hc.path, hc.timeout_secs).await;
+                        let host_hint = inst
+                            .host_override
+                            .as_deref()
+                            .or(sc.host_override.as_deref());
+                        let ok = probe_upstream(
+                            &inst.addr,
+                            &hc.path,
+                            hc.timeout_secs,
+                            pool.tls_connector.as_ref(),
+                            host_hint,
+                        )
+                        .await;
                         if ok {
                             inst.consecutive_failures.store(0, Ordering::Relaxed);
                             let succ = inst.consecutive_successes.fetch_add(1, Ordering::Relaxed) + 1;
@@ -497,14 +525,29 @@ impl UpstreamPool {
     }
 }
 
-async fn probe_http(addr: &str, path: &str, timeout_secs: u64) -> bool {
+async fn probe_upstream(
+    addr: &str,
+    path: &str,
+    timeout_secs: u64,
+    tls_connector: Option<&UpstreamTlsConnector>,
+    host_override: Option<&str>,
+) -> bool {
     let dur = Duration::from_secs(timeout_secs.max(1));
+    let host_hdr = host_override.unwrap_or(addr);
     let res = tokio::time::timeout(dur, async {
-        let mut stream = TcpStream::connect(addr).await.ok()?;
-        let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-        stream.write_all(req.as_bytes()).await.ok()?;
+        let tcp = TcpStream::connect(addr).await.ok()?;
+        let _ = tcp.set_nodelay(true);
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n");
         let mut buf = [0u8; 64];
-        let n = stream.read(&mut buf).await.ok()?;
+        let n = if let Some(tls) = tls_connector {
+            let mut tls_s = tls.connect_stream(tcp, host_override, addr).await.ok()?;
+            tls_s.write_all(req.as_bytes()).await.ok()?;
+            tls_s.read(&mut buf).await.ok()?
+        } else {
+            let mut plain = tcp;
+            plain.write_all(req.as_bytes()).await.ok()?;
+            plain.read(&mut buf).await.ok()?
+        };
         let line = std::str::from_utf8(&buf[..n]).ok()?;
         let code = line.split_whitespace().nth(1)?.parse::<u16>().ok()?;
         Some((200..400).contains(&code))
@@ -583,15 +626,8 @@ mod tests {
     fn test_swrr_distribution() {
         let cfg = UpstreamPoolConfig {
             lb: "swrr".into(),
-            consistent_hash_key: None,
-            failover_order: vec![],
-            scheme: "http".into(),
-            slow_start_secs: 0,
-            retry: RetryConfig::default(),
-            health_check: None,
             targets: vec![simple_target("a:80", 3), simple_target("b:80", 1)],
-            gslb: BTreeMap::new(),
-            subclusters: BTreeMap::new(),
+            ..Default::default()
         };
         let pool = UpstreamPool::new("test", &cfg).unwrap();
         let ctx = dummy_ctx();
@@ -619,15 +655,9 @@ mod tests {
         );
         let cfg = UpstreamPoolConfig {
             lb: "swrr".into(),
-            consistent_hash_key: None,
-            failover_order: vec![],
-            scheme: "http".into(),
-            slow_start_secs: 0,
-            retry: RetryConfig::default(),
-            health_check: None,
-            targets: vec![],
             gslb,
             subclusters,
+            ..Default::default()
         };
         let pool = UpstreamPool::new("shed", &cfg).unwrap();
         let err = pool.select_peer(&dummy_ctx(), &[]).err().unwrap();
@@ -657,15 +687,9 @@ mod tests {
         );
         let cfg = UpstreamPoolConfig {
             lb: "priority_failover".into(),
-            consistent_hash_key: None,
             failover_order: vec!["primary_openai".into(), "fallback_qwen".into()],
-            scheme: "http".into(),
-            slow_start_secs: 0,
-            retry: RetryConfig::default(),
-            health_check: None,
-            targets: vec![],
-            gslb: BTreeMap::new(),
             subclusters,
+            ..Default::default()
         };
         let pool = UpstreamPool::new("llm_router", &cfg).unwrap();
         let ctx = dummy_ctx();

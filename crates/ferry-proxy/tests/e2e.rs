@@ -1286,3 +1286,109 @@ upstream = "ping"
     let _ = tx.send(true);
     let _ = srv_handle.await;
 }
+
+#[tokio::test]
+async fn test_zero_config_auto_tls_https_listener_and_ca_export() {
+    let https_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let https_addr = https_probe.local_addr().unwrap();
+    drop(https_probe);
+
+    let admin_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_probe.local_addr().unwrap();
+    drop(admin_probe);
+
+    // Note: ZERO `[certificates.*]` configured — `tls = true` auto-mints Local Root CA & on-demand SNI certs!
+    let cfg_toml = format!(
+        r#"
+[basic]
+name = "ferry-autotls-e2e"
+graceful_shutdown_secs = 2
+admin_addr = "{admin_addr}"
+
+[tls]
+auto_mode = "local_ca"
+on_demand_sni = true
+
+[listeners.https]
+addr = "{https_addr}"
+tls = true
+
+[tenants.commerce]
+hosts = ["api.example.com"]
+
+[upstreams.ping]
+type = "direct_response"
+status = 200
+body = "pong\n"
+
+[routes.ping]
+listener = "*"
+path_exact = "/ping"
+upstream = "ping"
+"#
+    );
+
+    let cfg: FerryConfig = toml::from_str(&cfg_toml).unwrap();
+    let engine = FerryEngine::new(cfg).unwrap();
+    let (tx, rx) = watch::channel(false);
+    let srv_eng = Arc::clone(&engine);
+    let srv_handle = tokio::spawn(async move {
+        let _ = srv_eng.serve(None, rx).await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    // 1. Export live Local Root CA PEM via `GET /api/tls/ca.crt` & verify `/api/tls/status` certificate inventory!
+    let (st_status, _, status_json_str) =
+        send_http(admin_addr, "GET", "/api/tls/status", &[]).await;
+    assert_eq!(st_status, StatusCode::OK);
+    let status_val: serde_json::Value = serde_json::from_str(&status_json_str).unwrap();
+    assert_eq!(status_val["certificates"].as_array().unwrap().len(), 2);
+
+    let (ca_st, _, ca_pem) = send_http(admin_addr, "GET", "/api/tls/ca.crt", &[]).await;
+    assert_eq!(ca_st, StatusCode::OK);
+    assert!(ca_pem.contains("BEGIN CERTIFICATE"));
+
+    // 2. Trust ONLY the exported Local Root CA in a strict `tokio_rustls::TlsConnector` and send HTTPS request!
+    let mut reader = std::io::BufReader::new(ca_pem.as_bytes());
+    let certs = rustls_pemfile::certs(&mut reader)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certs[0].clone()).unwrap();
+    let cli_cfg = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(cli_cfg));
+
+    let tcp = TcpStream::connect(https_addr).await.unwrap();
+    let sni = rustls::pki_types::ServerName::try_from("dynamic.dev.local".to_string()).unwrap();
+    let tls_stream = connector.connect(sni, tcp).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls_stream))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method("GET")
+        .uri("/ping")
+        .header("Host", "dynamic.dev.local")
+        .header("X-Ferry-Trace", "3")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cli_diag = resp
+        .headers()
+        .get("x-ferry-diag-client")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(cli_diag.contains("ja4=t13"), "expected TLS 1.3 JA4 in: {cli_diag}");
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"pong\n");
+
+    let _ = tx.send(true);
+    let _ = srv_handle.await;
+}

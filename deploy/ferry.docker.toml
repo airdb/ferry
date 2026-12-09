@@ -62,12 +62,30 @@ redact_headers = ["authorization", "cookie", "x-api-key"]
 hash_chain = true
 
 # ==============================================================================
+# ZERO-CONFIG AUTO-TLS & PERSISTENT LOCAL ROOT CA (ferry-transport::keygen)
+# ==============================================================================
+[tls]
+# Persists `ferry-local-ca.crt` & `ferry-local-ca.key` in mounted `./logs/tls` across container restarts!
+# Export CA anytime via: `curl -s http://127.0.0.1:9090/api/tls/ca.crt -o ferry-local-ca.crt`
+auto_mode = "local_ca"
+storage_dir = "/var/log/ferry/tls"
+on_demand_sni = true
+
+# ==============================================================================
 # INGRESS DOMAIN (ferry-upstream)
 # ==============================================================================
 [ingress.listeners.http_8080]
 addr = "0.0.0.0:8080"
 protocols = ["http1", "http2"]
 tls = false
+ssl_reject_handshake = true
+proxy_protocol = false
+
+[ingress.listeners.https_8443]
+addr = "0.0.0.0:8443"
+protocols = ["http1", "http2"]
+tls = true
+auto_tls = true
 ssl_reject_handshake = true
 proxy_protocol = false
 
@@ -118,14 +136,14 @@ targets = [
 ]
 
 [ingress.routes.ping]
-listener = "http_8080"
+listeners = ["http_8080", "https_8443"]
 path_exact = "/ping"
 priority = 100
 plugins = ["std_headers"]
 upstream = "ping"
 
 [ingress.routes.canary_api]
-listener = "http_8080"
+listeners = ["http_8080", "https_8443"]
 tenant = "commerce"
 path_prefix = "/v1/"
 priority = 50
@@ -136,7 +154,7 @@ upstream = "api_pool"
 mirror = { upstream = "shadow_pool", sample_rate = 1.0 }
 
 [ingress.routes.default_api]
-listener = "http_8080"
+listeners = ["http_8080", "https_8443"]
 tenant = "commerce"
 path_prefix = "/"
 priority = 10

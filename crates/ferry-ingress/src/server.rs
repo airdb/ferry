@@ -17,6 +17,7 @@ use ferry_fingerprint::{
     PrefixedStream, TlsFingerprint,
 };
 use ferry_mirror::MirrorStatsHub;
+use ferry_tls::{extract_peer_cert_identity, PeerCertIdentity};
 use ferry_trace::{
     convert_trace_steps, format_match_steps_compact, format_proxy_status_scoped,
     format_server_timing_with_desc, redact_header_map, sanitize_header_val, DomainTraceDetail,
@@ -273,6 +274,9 @@ impl IngressServer {
                                             if let Some(tfp) = &tls_fp_opt {
                                                 client.tls_version = Some(tfp.tls_version_label.clone());
                                             }
+                                            let peer_cert_opt =
+                                                extract_peer_cert_identity(conn.peer_certificates())
+                                                    .map(Arc::new);
                                             let io = TokioIo::new(tls_stream);
                                             let svc = service_fn(move |req| {
                                                 Arc::clone(&srv_c).handle_http_request(
@@ -280,6 +284,7 @@ impl IngressServer {
                                                     client.clone(),
                                                     true,
                                                     tls_fp_opt.clone(),
+                                                    peer_cert_opt.clone(),
                                                     req,
                                                 )
                                             });
@@ -293,6 +298,7 @@ impl IngressServer {
                                             name.clone(),
                                             client.clone(),
                                             false,
+                                            None,
                                             None,
                                             req,
                                         )
@@ -317,6 +323,7 @@ impl IngressServer {
         mut client: ClientInfo,
         is_tls: bool,
         tls_fp: Option<Arc<TlsFingerprint>>,
+        peer_cert: Option<Arc<PeerCertIdentity>>,
         req: Request<Incoming>,
     ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
         let snap = self.snapshot();
@@ -384,6 +391,19 @@ impl IngressServer {
             &client.fingerprint,
             snap.config.fingerprint.enabled && snap.config.fingerprint.inject_upstream_headers,
         );
+        // Strip spoofed mTLS client headers and inject verified mTLS identity when present
+        headers.remove("x-ferry-client-cert-cn");
+        headers.remove("x-ferry-client-cert-sha256");
+        if let Some(pc) = peer_cert.as_deref() {
+            if let Ok(hv) = HeaderValue::from_str(&pc.fingerprint_sha256) {
+                headers.insert(HeaderName::from_static("x-ferry-client-cert-sha256"), hv);
+            }
+            if let Some(cn) = &pc.cn {
+                if let Ok(hv) = HeaderValue::from_str(cn) {
+                    headers.insert(HeaderName::from_static("x-ferry-client-cert-cn"), hv);
+                }
+            }
+        }
 
         // Stage 1: Tenant resolution + tenant-isolated Real IP extraction
         let tenant = snap.resolve_tenant(&host, &client.local_addr.ip().to_string());
@@ -412,6 +432,9 @@ impl IngressServer {
         // Align request & timeline clock origin to entry `id_t0` so `sum(stages) <= total`
         ctx.start_time = id_t0;
         ctx.tenant_id = tenant.id.clone();
+        if peer_cert.is_some() {
+            ctx.add_tag("mtls:verified");
+        }
         let trace_ctx = TraceContext::from_headers_verified(
             &ctx.request_headers,
             Some(ctx.client.real_ip),
@@ -1090,6 +1113,7 @@ impl IngressServer {
                             mut resp,
                             sender,
                             peer_addr,
+                            pool_key,
                             subcluster,
                             selected_model,
                             ttfb_ms,
@@ -1148,7 +1172,7 @@ impl IngressServer {
                                 .and_then(|v| v.to_str().ok())
                                 .map(ToOwned::to_owned);
 
-                            let peer_key_for_pool = peer_addr.clone();
+                            let peer_key_for_pool = pool_key;
                             ctx.upstream_addr = Some(peer_addr);
                             ctx.upstream_subcluster = Some(subcluster);
                             ctx.upstream_ttfb_ms = Some(ttfb_ms);
@@ -1681,11 +1705,26 @@ impl IngressServer {
         };
 
         self.conn_mgr.tune_tcp(&stream);
-        let mut sender = match self
-            .conn_pool
-            .handshake_stream(stream, &target_addr, true)
+        let hs_res = if let Some(tls_conn) = &peer.tls_connector {
+            match tokio::time::timeout(
+                connect_dur,
+                tls_conn.connect_stream(stream, peer.host_override.as_deref(), &target_addr),
+            )
             .await
-        {
+            {
+                Ok(Ok(tls_s)) => self.conn_pool.handshake_io(tls_s, &target_addr, true).await,
+                Ok(Err(err)) => Err(err),
+                Err(_) => Err(ProxyError::UpstreamTimeout {
+                    target: target_addr.clone(),
+                    detail: "wss TLS handshake timeout".into(),
+                }),
+            }
+        } else {
+            self.conn_pool
+                .handshake_stream(stream, &target_addr, true)
+                .await
+        };
+        let mut sender = match hs_res {
             Ok(s) => s,
             Err(err) => {
                 pool.record_peer_failure(&peer);
@@ -2115,6 +2154,7 @@ async fn forward_once(
         SendRequest<Full<Bytes>>,
         String,
         String,
+        String,
         Option<String>,
         u64,
         bool,
@@ -2128,6 +2168,13 @@ async fn forward_once(
     let host_override = peer.host_override.clone();
     let api_key_override = peer.api_key.clone();
     let path_override = peer.path_override.clone();
+    let tls_connector = peer.tls_connector.clone();
+    let pool_key = if let Some(ref tc) = tls_connector {
+        let sni = tc.effective_sni(host_override.as_deref(), &target_addr);
+        format!("https://{sni}@{target_addr}")
+    } else {
+        target_addr.clone()
+    };
 
     let effective_body = match &selected_model {
         Some(m) => rewrite_json_model_field(&body, m),
@@ -2208,8 +2255,8 @@ async fn forward_once(
     let t0 = Instant::now();
     let ttfb_dur = Duration::from_secs(timeouts.upstream_first_byte_secs.max(1));
 
-    // Fast path: try reusing an idle Keep-Alive connection from LIFO pool
-    if let Some(mut pooled_sender) = conn_pool.checkout(&target_addr) {
+    // Fast path: try reusing an idle Keep-Alive connection from LIFO pool (keyed by scheme + SNI + addr)
+    if let Some(mut pooled_sender) = conn_pool.checkout(&pool_key) {
         let out_req = build_upstream_req(effective_body.clone()).map_err(|e| {
             peer.release_conn();
             (e, Some(target_addr.clone()))
@@ -2223,6 +2270,7 @@ async fn forward_once(
                     resp,
                     pooled_sender,
                     target_addr,
+                    pool_key,
                     subcluster,
                     selected_model,
                     ttfb_ms,
@@ -2275,10 +2323,25 @@ async fn forward_once(
         }
     };
 
-    let mut sender = match conn_pool
-        .handshake_stream(stream, &target_addr, false)
+    let hs_res = if let Some(tls_conn) = &tls_connector {
+        let _ = stream.set_nodelay(true);
+        match tokio::time::timeout(
+            connect_dur,
+            tls_conn.connect_stream(stream, host_override.as_deref(), &target_addr),
+        )
         .await
-    {
+        {
+            Ok(Ok(tls_s)) => conn_pool.handshake_io(tls_s, &target_addr, false).await,
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(ProxyError::UpstreamTimeout {
+                target: target_addr.clone(),
+                detail: "upstream TLS handshake timeout".into(),
+            }),
+        }
+    } else {
+        conn_pool.handshake_stream(stream, &target_addr, false).await
+    };
+    let mut sender = match hs_res {
         Ok(s) => s,
         Err(err) => {
             pool.record_peer_failure(&peer);
@@ -2325,6 +2388,7 @@ async fn forward_once(
         resp,
         sender,
         target_addr,
+        pool_key,
         subcluster,
         selected_model,
         ttfb_ms,

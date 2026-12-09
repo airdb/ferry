@@ -8,10 +8,12 @@ services:
     restart: unless-stopped
     ports:
       - "${FERRY_HTTP_PORT:-8080}:8080"
+      - "${FERRY_HTTPS_PORT:-8443}:8443"
       - "${FERRY_EGRESS_PORT:-3128}:3128"
       - "${FERRY_ADMIN_PORT:-9090}:9090"
     expose:
       - "8080"
+      - "8443"
       - "3128"
       - "9090"
     volumes:

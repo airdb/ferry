@@ -7,6 +7,7 @@ members = [
     "crates/ferry-expr",
     "crates/ferry-router",
     "crates/ferry-config",
+    "crates/ferry-tls",
     "crates/ferry-ratelimit",
     "crates/ferry-waf",
     "crates/ferry-cache",
@@ -50,6 +51,7 @@ ipnet = "2"
 parking_lot = "0.12"
 rand = "0.8"
 regex = "1"
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
@@ -71,6 +73,7 @@ ferry-fingerprint = { path = "crates/ferry-fingerprint" }
 ferry-expr = { path = "crates/ferry-expr" }
 ferry-router = { path = "crates/ferry-router" }
 ferry-config = { path = "crates/ferry-config" }
+ferry-tls = { path = "crates/ferry-tls" }
 ferry-ratelimit = { path = "crates/ferry-ratelimit" }
 ferry-waf = { path = "crates/ferry-waf" }
 ferry-cache = { path = "crates/ferry-cache" }

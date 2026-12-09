@@ -17,6 +17,7 @@ ferry-fingerprint.workspace = true
 ferry-mirror.workspace = true
 ferry-plugin.workspace = true
 ferry-router.workspace = true
+ferry-tls.workspace = true
 ferry-trace.workspace = true
 ferry-transport.workspace = true
 ferry-upstream.workspace = true

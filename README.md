@@ -55,20 +55,21 @@ flowchart LR
 
 ---
 
-## 2. Workspace 架构矩阵（19 Crates + 3 Binaries）
+## 2. Workspace 架构矩阵（20 Crates + 3 Binaries）
 
 | 模块路径 | 职责说明 |
 | :--- | :--- |
 | `bin/ferry` | 网关主进程二进制（支持 `-c ferry.toml`、`--test` 预检、`SIGHUP` + mtime 零停机 `ArcSwap` 热重载） |
-| `bin/ferry-ctl` | 运维与紫队诊断 CLI（`test`、`simulate`、`ping`、`drill`、`trace`、`trace-token`、`tap`、`conn`、`fp` 指纹统计） |
+| `bin/ferry-ctl` | 运维与紫队诊断 CLI（`test`、`simulate`、`ping`、`drill`、`trace`、`trace-token`、`tap`、`conn`、`fp`、`cert` 证书与 PKI 管理） |
 | `bin/ferry-fw` | 宿主机防火墙联动守护工具（对接 Linux `nftables` / macOS `pf` 下发恶意 IP 封禁） |
 | `crates/ferry-core` | 核心上下文 `RequestContext`、`FingerprintInfo`、`ProxyError`、`MetricsStore` 与四级安全态势 `AtomicPosture` |
 | `crates/ferry-config` | 双域 TOML Schema、`env://` / `file://` 凭据解析与跨对象引用静态校验器 |
+| `crates/ferry-tls` | 统一 TLS 与本地 PKI 引擎（零依赖纯 Rust `ring` ECDSA P-256 Local Root CA 与按需 SNI、X.509 到期剩余天数盘点、入站/出站双向 mTLS 与 `scheme = "https"` 加密回源） |
 | `crates/ferry-conn` | 长连接全生命周期治理引擎（5 万级四级并发准入、OS TCP Keepalive、`ConnRegistry` 活跃表、4KB×2 `ManagedRelay`、`TrackedStreamBody`、精准 Kill 与滚动 Drain） |
 | `crates/ferry-fingerprint` | 多维被动流量与设备指纹引擎（`PrefixedStream` 零拷贝 `ClientHello` 嗅探、`JA3`/`JA4`/`JA4H`、UA/TLS 伪装与域前置检测、`FpStatsHub`） |
 | `crates/ferry-expr` | 预编译类型化路由/插件条件表达式引擎（Condition DSL，请求热路径零字符串解析） |
 | `crates/ferry-router` | 反向域名后缀字典树（`DomainTrie`）、路径前缀树、CIDR 最长前缀匹配（IPv4/IPv6 LPM）与 GeoIP 解析 |
-| `crates/ferry-transport` | Rustls 动态 SNI、`PROXY protocol v1` 可信真实 IP 提取、以及 LIFO `HttpKeepAlivePool` 上游连接池 |
+| `crates/ferry-transport` | L4 TCP/UDP 流代理、`PROXY protocol v1` 可信真实 IP 提取、以及支持 HTTP/HTTPS 双模复用的 LIFO `HttpKeepAlivePool` 连接池 |
 | `crates/ferry-ratelimit` | 多算法限流器（`GCRA`、`TokenBucket`、`SlidingWindow`）、并发连接数闸门与带宽限速 |
 | `crates/ferry-waf` | 内置无锁异常评分 WAF（SQLi / XSS / Path Traversal / SSRF / Scanner 检测 + 战时态势自动提级） |
 | `crates/ferry-cache` | L1 内存 + L2 磁盘多级 HTTP 缓存、Singleflight 并发回源合并、`stale-while-revalidate` 与精准 Purge |
@@ -96,8 +97,12 @@ cargo build --bins
 ./target/debug/ferry -c examples/ferry.toml --test
 cargo test
 
-# 3. 启动网关（Ingress :8080 | Egress :3128 | Admin Dashboard :9090）
+# 3. 启动网关（Ingress HTTP :8080 + 零配置 HTTPS :8443 | Egress :3128 | Admin Dashboard :9090）
 ./target/debug/ferry -c examples/ferry.toml
+
+# 4. 一键导出内置 Local Root CA 并免 `-k` 测试 HTTPS + HTTP/2 + TLS JA4 指纹
+./target/debug/ferry-ctl cert export-ca --admin 127.0.0.1:9090 -o ferry-local-ca.crt
+curl --cacert ferry-local-ca.crt -v https://127.0.0.1:8443/ping -H "X-Ferry-Trace: 3"
 ```
 
 ### 方式 B：Docker Compose 一键拉起双域多机房拓扑
