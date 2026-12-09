@@ -1,6 +1,7 @@
 use crate::engine::FerryEngine;
 use crate::rbac::AuthVerdict;
 use bytes::Bytes;
+use ferry_conn::{KillFilter, KillReason};
 use ferry_core::SecurityPosture;
 use ferry_egress::{EgressEscaper, EgressSimulateRequest};
 use ferry_ingress::{SimulateRequest, Upstream};
@@ -229,8 +230,16 @@ pub async fn handle_admin_request(
             resp
         }
         (Method::GET, "/ping") => {
-            let mut resp = Response::new(full_box(Bytes::from_static(b"pong")));
-            *resp.status_mut() = StatusCode::OK;
+            let (status, body_txt) = if engine.conn_manager().drain().should_fail_healthcheck() {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Bytes::from_static(b"draining"),
+                )
+            } else {
+                (StatusCode::OK, Bytes::from_static(b"pong"))
+            };
+            let mut resp = Response::new(full_box(body_txt));
+            *resp.status_mut() = status;
             resp.headers_mut().insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("text/plain; charset=utf-8"),
@@ -265,6 +274,101 @@ pub async fn handle_admin_request(
                     "egress_escapers": snap.config.egress.escapers.len(),
                     "l4_streams": snap.config.streams.len(),
                     "conn_pool": pool_stats,
+                    "conn_stats": engine.conn_manager().stats(),
+                }),
+            )
+        }
+        (Method::GET, "/api/conns") => {
+            let qp = parse_query_params(&query_str);
+            let protocol = qp.get("protocol").map(String::as_str);
+            let direction = qp.get("direction").map(String::as_str);
+            let tenant = qp.get("tenant").map(String::as_str);
+            let ip = qp
+                .get("ip")
+                .or_else(|| qp.get("client_ip"))
+                .map(String::as_str);
+            let sort = qp.get("sort").map(String::as_str);
+            let limit = qp
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(50);
+            let reg = engine.conn_manager().registry();
+            let items = reg.list(protocol, direction, tenant, ip, sort, limit);
+            json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "active_total": reg.len(),
+                    "items": items,
+                }),
+            )
+        }
+        (Method::GET, "/api/conns/stats") => {
+            let st = engine.conn_manager().stats();
+            json_response(StatusCode::OK, &st)
+        }
+        (Method::POST, "/api/conns/kill") => {
+            let bytes = match req.into_body().collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(e) => {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        &serde_json::json!({"error": format!("read body failed: {e}")}),
+                    )
+                }
+            };
+            match serde_json::from_slice::<KillFilter>(&bytes) {
+                Ok(filter) => {
+                    if filter.is_empty() {
+                        return json_response(
+                            StatusCode::BAD_REQUEST,
+                            &serde_json::json!({
+                                "error": "empty kill filter rejected; specify conn_id, client_ip, tenant, protocol, target, or all=true"
+                            }),
+                        );
+                    }
+                    let killed = engine
+                        .conn_manager()
+                        .registry()
+                        .kill_matching(&filter, KillReason::AdminKill);
+                    tracing::warn!(
+                        actor = %principal.subject,
+                        role = principal.role.as_str(),
+                        killed,
+                        "terminated active long connections via admin API"
+                    );
+                    json_response(
+                        StatusCode::OK,
+                        &serde_json::json!({
+                            "actor": principal.subject,
+                            "role": principal.role.as_str(),
+                            "killed": killed,
+                        }),
+                    )
+                }
+                Err(e) => json_response(
+                    StatusCode::BAD_REQUEST,
+                    &serde_json::json!({"error": format!("invalid kill filter json: {e}")}),
+                ),
+            }
+        }
+        (Method::POST, "/api/conns/drain") => {
+            let transitioned = engine.conn_manager().drain().begin_drain();
+            let active = engine.conn_manager().registry().len();
+            tracing::warn!(
+                actor = %principal.subject,
+                role = principal.role.as_str(),
+                transitioned,
+                active_long_connections = active,
+                "node entered graceful draining mode via admin API"
+            );
+            json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "actor": principal.subject,
+                    "role": principal.role.as_str(),
+                    "transitioned": transitioned,
+                    "drain_state": engine.conn_manager().drain().state().as_str(),
+                    "active_long_connections": active,
                 }),
             )
         }
@@ -300,16 +404,34 @@ pub async fn handle_admin_request(
             #[derive(serde::Deserialize)]
             struct PostureReq {
                 posture: String,
+                #[serde(default)]
+                kill_existing: Option<bool>,
             }
             match serde_json::from_slice::<PostureReq>(&bytes) {
                 Ok(pr) => match SecurityPosture::parse_str(&pr.posture) {
                     Some(next) => {
                         let prev = engine.posture().set(next);
+                        let should_kill = pr.kill_existing.unwrap_or_else(|| {
+                            next == SecurityPosture::Lockdown
+                                && engine.snapshot().config.connections.kill_on_lockdown
+                        });
+                        let killed_connections = if should_kill {
+                            engine.conn_manager().registry().kill_matching(
+                                &KillFilter {
+                                    all: true,
+                                    ..Default::default()
+                                },
+                                KillReason::SecurityLockdown,
+                            )
+                        } else {
+                            0
+                        };
                         tracing::warn!(
                             actor = %principal.subject,
                             role = principal.role.as_str(),
                             previous = prev.as_str(),
                             current = next.as_str(),
+                            killed_connections,
                             "security posture switched via admin API"
                         );
                         json_response(
@@ -321,6 +443,7 @@ pub async fn handle_admin_request(
                                 "posture": next.as_str(),
                                 "level": next.as_u8(),
                                 "description": next.description(),
+                                "killed_connections": killed_connections,
                             }),
                         )
                     }
@@ -346,6 +469,7 @@ pub async fn handle_admin_request(
             prom.push_str(&engine.audit().render_prometheus());
             prom.push_str(&engine.mirror_hub().render_prometheus());
             prom.push_str(&engine.conn_pool().render_prometheus());
+            prom.push_str(&engine.conn_manager().render_prometheus());
             prom.push_str(&engine.recorder().render_prometheus());
             prom.push_str(&engine.l4_streams().render_prometheus());
             let posture = engine.posture().get();

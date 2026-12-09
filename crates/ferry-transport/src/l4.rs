@@ -1,7 +1,10 @@
 use dashmap::DashMap;
 use ferry_config::validate::parse_cidr_or_ip;
 use ferry_config::{FerryConfig, RetryConfig, UpstreamPoolConfig};
-use ferry_core::{ClientInfo, ProxyError, RequestContext};
+use ferry_conn::{
+    relay_bidirectional_managed, ConnManager, ConnProtocol, RegisterConnSpec, TrackedConn,
+};
+use ferry_core::{ClientInfo, ProxyError, RequestContext, TrafficDirection};
 use ferry_router::CidrMatcher;
 use ferry_upstream::{Upstream, UpstreamPool};
 use http::HeaderMap;
@@ -266,15 +269,17 @@ impl L4StreamManager {
 
     pub fn spawn_listeners(
         &self,
+        conn_mgr: &Arc<ConnManager>,
         shutdown_rx: &watch::Receiver<bool>,
     ) -> Result<Vec<JoinHandle<()>>, ProxyError> {
         let mut handles = Vec::new();
         for st in &self.streams {
             let st_c = Arc::clone(st);
+            let cm = Arc::clone(conn_mgr);
             let rx = shutdown_rx.clone();
             match st.protocol {
-                L4Protocol::Tcp => handles.push(tokio::spawn(run_tcp_stream(st_c, rx))),
-                L4Protocol::Udp => handles.push(tokio::spawn(run_udp_stream(st_c, rx))),
+                L4Protocol::Tcp => handles.push(tokio::spawn(run_tcp_stream(st_c, cm, rx))),
+                L4Protocol::Udp => handles.push(tokio::spawn(run_udp_stream(st_c, cm, rx))),
             }
         }
         Ok(handles)
@@ -295,7 +300,11 @@ fn synthetic_l4_ctx(stream_name: &str, client_addr: SocketAddr, local_addr: Sock
     )
 }
 
-async fn run_tcp_stream(st: Arc<CompiledL4Stream>, mut rx: watch::Receiver<bool>) {
+async fn run_tcp_stream(
+    st: Arc<CompiledL4Stream>,
+    conn_mgr: Arc<ConnManager>,
+    mut rx: watch::Receiver<bool>,
+) {
     let listener = match TcpListener::bind(st.listen).await {
         Ok(l) => l,
         Err(e) => {
@@ -316,10 +325,15 @@ async fn run_tcp_stream(st: Arc<CompiledL4Stream>, mut rx: watch::Receiver<bool>
                     st.blocked_acl_total.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
+                let Ok(permit) = conn_mgr.admission().try_acquire(&st.name, peer_addr.ip()) else {
+                    continue;
+                };
+                conn_mgr.tune_tcp(&client_sock);
                 let local_addr = client_sock.local_addr().unwrap_or(st.listen);
                 let st_c = Arc::clone(&st);
+                let cm_c = Arc::clone(&conn_mgr);
                 tokio::spawn(async move {
-                    let _ = client_sock.set_nodelay(true);
+                    let _permit = permit;
                     st_c.connections_total.fetch_add(1, Ordering::Relaxed);
                     st_c.active_connections.fetch_add(1, Ordering::Relaxed);
 
@@ -333,9 +347,9 @@ async fn run_tcp_stream(st: Arc<CompiledL4Stream>, mut rx: watch::Receiver<bool>
                         let addr = peer.addr().to_string();
                         match tokio::time::timeout(st_c.connect_timeout, TcpStream::connect(&addr)).await {
                             Ok(Ok(up_sock)) => {
-                                let _ = up_sock.set_nodelay(true);
+                                cm_c.tune_tcp(&up_sock);
                                 peer.instance.record_success();
-                                dialed = Some((up_sock, peer));
+                                dialed = Some((up_sock, peer, addr));
                                 break;
                             }
                             _ => {
@@ -346,7 +360,17 @@ async fn run_tcp_stream(st: Arc<CompiledL4Stream>, mut rx: watch::Receiver<bool>
                         }
                     }
 
-                    if let Some((mut up_sock, peer)) = dialed {
+                    if let Some((mut up_sock, peer, target_addr)) = dialed {
+                        let tracked = cm_c.registry().register(RegisterConnSpec {
+                            protocol: ConnProtocol::L4Tcp,
+                            direction: TrafficDirection::Ingress,
+                            listener: st_c.name.clone(),
+                            tenant: "default".into(),
+                            route_or_policy: Some(st_c.name.clone()),
+                            client_ip: peer_addr.ip(),
+                            auth_user: None,
+                            target: target_addr,
+                        });
                         let mut ok_to_relay = true;
                         if st_c.proxy_protocol_v1 {
                             let pp = format_proxy_protocol_v1(peer_addr, local_addr);
@@ -355,12 +379,17 @@ async fn run_tcp_stream(st: Arc<CompiledL4Stream>, mut rx: watch::Receiver<bool>
                             }
                         }
                         if ok_to_relay {
-                            if let Ok((from_client, from_upstream)) =
-                                tokio::io::copy_bidirectional(&mut client_sock, &mut up_sock).await
-                            {
-                                st_c.bytes_in.fetch_add(from_client, Ordering::Relaxed);
-                                st_c.bytes_out.fetch_add(from_upstream, Ordering::Relaxed);
-                            }
+                            let outcome = relay_bidirectional_managed(
+                                &mut client_sock,
+                                &mut up_sock,
+                                &tracked,
+                                &cm_c.relay_config(),
+                                cm_c.drain().subscribe_hard_stop(),
+                            )
+                            .await;
+                            st_c.bytes_in.fetch_add(outcome.bytes_in, Ordering::Relaxed);
+                            st_c.bytes_out
+                                .fetch_add(outcome.bytes_out, Ordering::Relaxed);
                         }
                         peer.release_conn();
                     }
@@ -374,10 +403,15 @@ async fn run_tcp_stream(st: Arc<CompiledL4Stream>, mut rx: watch::Receiver<bool>
 
 struct UdpNatSession {
     backend_sock: Arc<UdpSocket>,
+    tracked: TrackedConn,
     last_active_ms: AtomicU64,
 }
 
-async fn run_udp_stream(st: Arc<CompiledL4Stream>, mut rx: watch::Receiver<bool>) {
+async fn run_udp_stream(
+    st: Arc<CompiledL4Stream>,
+    conn_mgr: Arc<ConnManager>,
+    mut rx: watch::Receiver<bool>,
+) {
     let sock = match UdpSocket::bind(st.listen).await {
         Ok(s) => Arc::new(s),
         Err(e) => {
@@ -402,19 +436,26 @@ async fn run_udp_stream(st: Arc<CompiledL4Stream>, mut rx: watch::Receiver<bool>
                     st.blocked_acl_total.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
-                st.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
                 let now_ms = origin.elapsed().as_millis() as u64;
 
                 if let Some(existing) = sessions.get(&client_addr) {
+                    st.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
+                    existing.tracked.add_bytes_in(n as u64);
                     existing.last_active_ms.store(now_ms, Ordering::Relaxed);
                     let _ = existing.backend_sock.send(&buf[..n]).await;
                     continue;
                 }
 
+                let Ok(permit) = conn_mgr.admission().try_acquire(&st.name, client_addr.ip()) else {
+                    continue;
+                };
+                st.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
+
                 // New UDP client NAT session
                 let ctx = synthetic_l4_ctx(&st.name, client_addr, st.listen);
                 let Ok(peer) = st.pool.select_peer(&ctx, &[]) else { continue; };
-                let target_addr: SocketAddr = match peer.addr().parse() {
+                let target_addr_str = peer.addr().to_string();
+                let target_addr: SocketAddr = match target_addr_str.parse() {
                     Ok(a) => a,
                     Err(_) => {
                         peer.release_conn();
@@ -431,11 +472,25 @@ async fn run_udp_stream(st: Arc<CompiledL4Stream>, mut rx: watch::Receiver<bool>
                     continue;
                 }
 
+                let tracked = conn_mgr.registry().register(RegisterConnSpec {
+                    protocol: ConnProtocol::L4Udp,
+                    direction: TrafficDirection::Ingress,
+                    listener: st.name.clone(),
+                    tenant: "default".into(),
+                    route_or_policy: Some(st.name.clone()),
+                    client_ip: client_addr.ip(),
+                    auth_user: None,
+                    target: target_addr_str,
+                });
+                tracked.add_bytes_in(n as u64);
+                let mut kill_rx = tracked.subscribe_kill();
+
                 let up_arc = Arc::new(up_udp);
                 let _ = up_arc.send(&buf[..n]).await;
 
                 let session = Arc::new(UdpNatSession {
                     backend_sock: Arc::clone(&up_arc),
+                    tracked,
                     last_active_ms: AtomicU64::new(now_ms),
                 });
                 sessions.insert(client_addr, Arc::clone(&session));
@@ -447,20 +502,27 @@ async fn run_udp_stream(st: Arc<CompiledL4Stream>, mut rx: watch::Receiver<bool>
                 let st_c = Arc::clone(&st);
                 let idle_dur = st.idle_timeout;
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let mut rbuf = vec![0u8; 65535];
                     loop {
-                        match tokio::time::timeout(idle_dur, up_arc.recv(&mut rbuf)).await {
-                            Ok(Ok(rn)) => {
-                                session.last_active_ms.store(
-                                    origin.elapsed().as_millis() as u64,
-                                    Ordering::Relaxed,
-                                );
-                                if listener_sock.send_to(&rbuf[..rn], client_addr).await.is_ok() {
-                                    st_c.bytes_out.fetch_add(rn as u64, Ordering::Relaxed);
-                                }
-                            }
-                            _ => {
+                        tokio::select! {
+                            _ = kill_rx.changed() => {
                                 break;
+                            }
+                            res = tokio::time::timeout(idle_dur, up_arc.recv(&mut rbuf)) => {
+                                match res {
+                                    Ok(Ok(rn)) => {
+                                        session.last_active_ms.store(
+                                            origin.elapsed().as_millis() as u64,
+                                            Ordering::Relaxed,
+                                        );
+                                        session.tracked.add_bytes_out(rn as u64);
+                                        if listener_sock.send_to(&rbuf[..rn], client_addr).await.is_ok() {
+                                            st_c.bytes_out.fetch_add(rn as u64, Ordering::Relaxed);
+                                        }
+                                    }
+                                    _ => break,
+                                }
                             }
                         }
                     }

@@ -1,6 +1,7 @@
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use ferry_config::{resolve_secret, FileConfigStore};
+use ferry_conn::{KillFilter, LiveConnSnapshot};
 use ferry_proxy::{CompiledSnapshot, SimulateRequest};
 use ferry_trace::{sign_xray_token, DomainTraceDetail, RequestTrace};
 use std::collections::BTreeMap;
@@ -129,6 +130,74 @@ enum Commands {
         max_events: usize,
         #[arg(long, default_value_t = false)]
         json: bool,
+    },
+    /// Inspect, kill, or gracefully drain active long-lived connections (`ferry-conn`: WebSocket / SSE / CONNECT / L4)
+    Conn {
+        #[command(subcommand)]
+        action: ConnCommands,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ConnCommands {
+    /// Show node-wide connection quotas, soft-watermark status, per-protocol active counts & kill reasons
+    Stats {
+        #[arg(long, default_value = "127.0.0.1:9090")]
+        admin: String,
+        #[arg(long)]
+        admin_token: Option<String>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// List active long-lived connections (WebSocket, SSE, Egress CONNECT, L4 TCP/UDP) sorted by bytes/age/idle
+    Ls {
+        #[arg(long, default_value = "127.0.0.1:9090")]
+        admin: String,
+        #[arg(long)]
+        admin_token: Option<String>,
+        /// Filter by protocol (`websocket` | `sse_stream` | `egress_connect` | `l4_tcp` | `l4_udp`)
+        #[arg(long)]
+        protocol: Option<String>,
+        /// Filter by direction (`ingress` | `egress`)
+        #[arg(long)]
+        direction: Option<String>,
+        #[arg(long)]
+        tenant: Option<String>,
+        #[arg(long)]
+        ip: Option<String>,
+        /// Sort order: `bytes` (default) | `age` | `idle`
+        #[arg(long, default_value = "bytes")]
+        sort: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Terminate matching active long-lived connections immediately in-flight
+    Kill {
+        #[arg(long, default_value = "127.0.0.1:9090")]
+        admin: String,
+        #[arg(long)]
+        admin_token: Option<String>,
+        #[arg(long)]
+        id: Option<u64>,
+        #[arg(long)]
+        ip: Option<String>,
+        #[arg(long)]
+        tenant: Option<String>,
+        #[arg(long)]
+        protocol: Option<String>,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long, default_value_t = false)]
+        all: bool,
+    },
+    /// Transition node into `Draining` state (`/ping` returns `503` for SLB/K8s detachment while existing tunnels finish)
+    Drain {
+        #[arg(long, default_value = "127.0.0.1:9090")]
+        admin: String,
+        #[arg(long)]
+        admin_token: Option<String>,
     },
 }
 
@@ -308,6 +377,9 @@ fn main() -> Result<()> {
                 max_events,
                 json,
             )?;
+        }
+        Commands::Conn { action } => {
+            run_conn_cli(action)?;
         }
     }
     Ok(())
@@ -850,6 +922,212 @@ fn render_multi_hop_waterfall(query_id: &str, spans: &[RequestTrace]) {
         }
         println!("----------------------------------------------------------------------------------------");
     }
+}
+
+fn http_post_json_body(
+    addr: &str,
+    path: &str,
+    admin_token: Option<&str>,
+    payload: &str,
+    timeout: Duration,
+) -> Result<(u16, String)> {
+    let auth_hdr = match admin_token {
+        Some(tok) => format!("Authorization: Bearer {}\r\n", tok.trim()),
+        None => String::new(),
+    };
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nUser-Agent: ferry-ctl-conn\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    let (status, full) = send_raw_http(addr, &req, timeout)?;
+    let body = full
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    Ok((status, body))
+}
+
+fn run_conn_cli(action: ConnCommands) -> Result<()> {
+    let timeout = Duration::from_secs(3);
+    match action {
+        ConnCommands::Stats {
+            admin,
+            admin_token,
+            json,
+        } => {
+            let ep = normalize_admin_addr(&admin);
+            let tok = admin_token
+                .or_else(|| std::env::var("FERRY_ADMIN_TOKEN").ok())
+                .filter(|s| !s.trim().is_empty());
+            let (status, body) = http_get_json_body(&ep, "/api/conns/stats", tok.as_deref(), timeout)?;
+            if status != 200 {
+                bail!("GET /api/conns/stats returned HTTP {status}: {body}");
+            }
+            let val: serde_json::Value = serde_json::from_str(&body)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+                return Ok(());
+            }
+            println!(
+                "Drain State         : {}",
+                val["drain_state"].as_str().unwrap_or("unknown")
+            );
+            println!(
+                "Global Sockets      : {} / {} (soft_watermark={})",
+                val["admission"]["global_active"].as_u64().unwrap_or(0),
+                val["admission"]["global_limit"].as_u64().unwrap_or(0),
+                val["admission"]["soft_watermark_active"]
+                    .as_bool()
+                    .unwrap_or(false)
+            );
+            println!(
+                "Active Long Conns   : {} (ws={}, sse={}, connect={}, l4_tcp={}, l4_udp={})",
+                val["active_long_connections"].as_u64().unwrap_or(0),
+                val["by_protocol"]["websocket"].as_u64().unwrap_or(0),
+                val["by_protocol"]["sse_stream"].as_u64().unwrap_or(0),
+                val["by_protocol"]["egress_connect"].as_u64().unwrap_or(0),
+                val["by_protocol"]["l4_tcp"].as_u64().unwrap_or(0),
+                val["by_protocol"]["l4_udp"].as_u64().unwrap_or(0),
+            );
+            println!(
+                "Rejected (4-Tier)   : global={}, listener={}, ip={}, tenant={}",
+                val["admission"]["rejected_global"].as_u64().unwrap_or(0),
+                val["admission"]["rejected_listener"].as_u64().unwrap_or(0),
+                val["admission"]["rejected_ip"].as_u64().unwrap_or(0),
+                val["admission"]["rejected_tenant"].as_u64().unwrap_or(0),
+            );
+            println!(
+                "Killed By Reason    : admin={}, lockdown={}, idle={}, lifetime={}, drain={}",
+                val["killed"]["admin_kill"].as_u64().unwrap_or(0),
+                val["killed"]["security_lockdown"].as_u64().unwrap_or(0),
+                val["killed"]["idle_timeout"].as_u64().unwrap_or(0),
+                val["killed"]["max_lifetime"].as_u64().unwrap_or(0),
+                val["killed"]["drain_timeout"].as_u64().unwrap_or(0),
+            );
+        }
+        ConnCommands::Ls {
+            admin,
+            admin_token,
+            protocol,
+            direction,
+            tenant,
+            ip,
+            sort,
+            limit,
+            json,
+        } => {
+            let ep = normalize_admin_addr(&admin);
+            let tok = admin_token
+                .or_else(|| std::env::var("FERRY_ADMIN_TOKEN").ok())
+                .filter(|s| !s.trim().is_empty());
+            let mut qp = vec![
+                format!("sort={sort}"),
+                format!("limit={}", limit.clamp(1, 1000)),
+            ];
+            if let Some(p) = protocol.filter(|s| !s.is_empty()) {
+                qp.push(format!("protocol={p}"));
+            }
+            if let Some(d) = direction.filter(|s| !s.is_empty()) {
+                qp.push(format!("direction={d}"));
+            }
+            if let Some(t) = tenant.filter(|s| !s.is_empty()) {
+                qp.push(format!("tenant={t}"));
+            }
+            if let Some(i) = ip.filter(|s| !s.is_empty()) {
+                qp.push(format!("ip={i}"));
+            }
+            let path = format!("/api/conns?{}", qp.join("&"));
+            let (status, body) = http_get_json_body(&ep, &path, tok.as_deref(), timeout)?;
+            if status != 200 {
+                bail!("GET {path} returned HTTP {status}: {body}");
+            }
+            let val: serde_json::Value = serde_json::from_str(&body)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+                return Ok(());
+            }
+            let items: Vec<LiveConnSnapshot> =
+                serde_json::from_value(val["items"].clone()).unwrap_or_default();
+            println!(
+                "{:<6} {:<15} {:<8} {:<12} {:<16} {:>7} {:>7} {:>10} {:>10}  {}",
+                "ID", "PROTOCOL", "DIR", "TENANT", "CLIENT_IP", "AGE(s)", "IDLE(s)", "BYTES_IN", "BYTES_OUT", "TARGET"
+            );
+            println!("{}", "-".repeat(120));
+            for c in &items {
+                println!(
+                    "{:<6} {:<15} {:<8} {:<12} {:<16} {:>7} {:>7} {:>10} {:>10}  {}",
+                    c.conn_id,
+                    c.protocol,
+                    c.direction,
+                    c.tenant,
+                    c.client_ip,
+                    c.age_secs,
+                    c.idle_secs,
+                    c.bytes_in,
+                    c.bytes_out,
+                    c.target
+                );
+            }
+            if items.is_empty() {
+                println!("(no active long-lived connections matching filter)");
+            }
+        }
+        ConnCommands::Kill {
+            admin,
+            admin_token,
+            id,
+            ip,
+            tenant,
+            protocol,
+            target,
+            all,
+        } => {
+            let filter = KillFilter {
+                conn_id: id,
+                client_ip: ip,
+                tenant,
+                protocol,
+                target,
+                all,
+            };
+            if filter.is_empty() {
+                bail!("refusing empty kill filter: pass --id, --ip, --tenant, --protocol, --target, or --all");
+            }
+            let ep = normalize_admin_addr(&admin);
+            let tok = admin_token
+                .or_else(|| std::env::var("FERRY_ADMIN_TOKEN").ok())
+                .filter(|s| !s.trim().is_empty());
+            let payload = serde_json::to_string(&filter)?;
+            let (status, body) =
+                http_post_json_body(&ep, "/api/conns/kill", tok.as_deref(), &payload, timeout)?;
+            if status != 200 {
+                bail!("POST /api/conns/kill returned HTTP {status}: {body}");
+            }
+            let val: serde_json::Value = serde_json::from_str(&body)?;
+            println!(
+                "Killed {} active long-lived connection(s)",
+                val["killed"].as_u64().unwrap_or(0)
+            );
+        }
+        ConnCommands::Drain { admin, admin_token } => {
+            let ep = normalize_admin_addr(&admin);
+            let tok = admin_token
+                .or_else(|| std::env::var("FERRY_ADMIN_TOKEN").ok())
+                .filter(|s| !s.trim().is_empty());
+            let (status, body) =
+                http_post_json_body(&ep, "/api/conns/drain", tok.as_deref(), "{}", timeout)?;
+            if status != 200 {
+                bail!("POST /api/conns/drain returned HTTP {status}: {body}");
+            }
+            let val: serde_json::Value = serde_json::from_str(&body)?;
+            println!(
+                "Node entered '{}' state (active_long_connections={})",
+                val["drain_state"].as_str().unwrap_or("draining"),
+                val["active_long_connections"].as_u64().unwrap_or(0)
+            );
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

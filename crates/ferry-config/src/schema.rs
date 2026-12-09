@@ -9,6 +9,9 @@ pub struct FerryConfig {
     /// Admin Control Plane (`:9090`) authentication & role-based access control (`admin` | `ops` | `sec` | `auditor`)
     #[serde(default)]
     pub admin: AdminAuthConfig,
+    /// Long-lived connection governance (`ferry-conn` · 50,000 single-node baseline)
+    #[serde(default)]
+    pub connections: ConnectionsConfig,
     /// GeoIP / Country / Macro-region mapping for multinational routing (by country / region)
     #[serde(default)]
     pub geo: GeoConfig,
@@ -64,6 +67,61 @@ pub struct AdminAuthConfig {
 pub struct AdminUserConfig {
     pub password: String,
     pub role: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectionsConfig {
+    /// Node-wide max concurrent connections (default `50_000`, fits standard `ulimit -n 65535`; `0` = unlimited)
+    #[serde(default = "default_50000_u64")]
+    pub max_global_conns: u64,
+    /// Soft watermark ratio (`0.1`..=`1.0`, default `0.85`): halves idle timeout when crossed
+    #[serde(default = "default_soft_watermark")]
+    pub soft_watermark_ratio: f64,
+    /// Per-client-IP concurrent connection cap (`0` = unlimited, default `512`)
+    #[serde(default = "default_512_u64")]
+    pub max_conns_per_ip: u64,
+    #[serde(default = "default_true")]
+    pub tcp_nodelay: bool,
+    #[serde(default = "default_60")]
+    pub tcp_keepalive_idle_secs: u64,
+    #[serde(default = "default_15")]
+    pub tcp_keepalive_interval_secs: u64,
+    #[serde(default = "default_3_u32")]
+    pub tcp_keepalive_retries: u32,
+    /// Per-direction relay buffer size in bytes (default `4096` = 4KB; 8KB total per tunnel)
+    #[serde(default = "default_4096")]
+    pub relay_buffer_size_bytes: usize,
+    /// Application-level bidirectional idle timeout for long-lived connections (`0` = unlimited, default `300s`)
+    #[serde(default = "default_300")]
+    pub idle_timeout_secs: u64,
+    /// Maximum connection lifetime in seconds (`0` = unlimited)
+    #[serde(default)]
+    pub max_lifetime_secs: u64,
+    /// Return HTTP `503` on `/ping` while node is in `Draining` state for graceful SLB/K8s detachment
+    #[serde(default = "default_true")]
+    pub drain_healthcheck_503: bool,
+    /// Automatically terminate existing long-lived connections when SecurityPosture enters `lockdown`
+    #[serde(default)]
+    pub kill_on_lockdown: bool,
+}
+
+impl Default for ConnectionsConfig {
+    fn default() -> Self {
+        Self {
+            max_global_conns: default_50000_u64(),
+            soft_watermark_ratio: default_soft_watermark(),
+            max_conns_per_ip: default_512_u64(),
+            tcp_nodelay: true,
+            tcp_keepalive_idle_secs: 60,
+            tcp_keepalive_interval_secs: 15,
+            tcp_keepalive_retries: 3,
+            relay_buffer_size_bytes: 4096,
+            idle_timeout_secs: 300,
+            max_lifetime_secs: 0,
+            drain_healthcheck_503: true,
+            kill_on_lockdown: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -241,6 +299,8 @@ pub struct StreamProxyConfig {
     pub connect_timeout_secs: u64,
     #[serde(default = "default_60")]
     pub idle_timeout_secs: u64,
+    #[serde(default)]
+    pub max_conns: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,6 +374,8 @@ pub struct EgressListenerConfig {
     pub require_auth: bool,
     #[serde(default = "default_30")]
     pub idle_timeout_secs: u64,
+    #[serde(default)]
+    pub max_conns: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -470,6 +532,8 @@ pub struct ListenerConfig {
     pub default_cert: Option<String>,
     #[serde(default)]
     pub proxy_protocol: bool,
+    #[serde(default)]
+    pub max_conns: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1060,6 +1124,15 @@ fn default_trace_trusted_cidrs() -> Vec<String> {
 }
 fn default_tcp_proto() -> String {
     "tcp".into()
+}
+fn default_50000_u64() -> u64 {
+    50_000
+}
+fn default_512_u64() -> u64 {
+    512
+}
+fn default_soft_watermark() -> f64 {
+    0.85
 }
 fn default_fail_open() -> String {
     "open".into()

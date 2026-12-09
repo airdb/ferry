@@ -66,6 +66,18 @@ pub fn validate_config(cfg: &FerryConfig) -> Result<(), ProxyError> {
         return Err(ProxyError::Config("trace.max_hops must be >= 1".into()));
     }
 
+    // Validate [connections]
+    if !(0.1..=1.0).contains(&cfg.connections.soft_watermark_ratio) {
+        return Err(ProxyError::Config(
+            "connections.soft_watermark_ratio must be in [0.1, 1.0]".into(),
+        ));
+    }
+    if !(512..=65536).contains(&cfg.connections.relay_buffer_size_bytes) {
+        return Err(ProxyError::Config(
+            "connections.relay_buffer_size_bytes must be in [512, 65536]".into(),
+        ));
+    }
+
     // Validate [audit.dlp]
     validate_dlp_params(
         "audit.dlp",

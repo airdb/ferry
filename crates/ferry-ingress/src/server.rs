@@ -4,6 +4,10 @@ use bytes::Bytes;
 use ferry_audit::{AuditDecision, AuditEngine};
 use ferry_cache::singleflight::CoalesceRole;
 use ferry_cache::CacheLookup;
+use ferry_conn::{
+    relay_bidirectional_managed, ConnManager, ConnProtocol, RegisterConnSpec, TenantPermit,
+    TrackedStreamBody,
+};
 use ferry_core::{
     BufferingMode, ClientInfo, IpSource, MetricsStore, PluginAction, ProxyError, RequestContext,
     SimpleResponse, TrafficDirection,
@@ -41,6 +45,7 @@ pub struct IngressServer {
     recorder: Arc<FlightRecorder>,
     mirror_hub: Arc<MirrorStatsHub>,
     conn_pool: Arc<HttpKeepAlivePool>,
+    conn_mgr: Arc<ConnManager>,
     hc_handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -105,6 +110,26 @@ impl IngressServer {
         mirror_hub: Arc<MirrorStatsHub>,
         conn_pool: Arc<HttpKeepAlivePool>,
     ) -> Arc<Self> {
+        Self::with_conn_manager(
+            snapshot,
+            audit,
+            metrics,
+            recorder,
+            mirror_hub,
+            conn_pool,
+            Arc::new(ConnManager::default()),
+        )
+    }
+
+    pub fn with_conn_manager(
+        snapshot: Arc<ArcSwap<CompiledIngressSnapshot>>,
+        audit: Arc<ArcSwap<AuditEngine>>,
+        metrics: Arc<MetricsStore>,
+        recorder: Arc<FlightRecorder>,
+        mirror_hub: Arc<MirrorStatsHub>,
+        conn_pool: Arc<HttpKeepAlivePool>,
+        conn_mgr: Arc<ConnManager>,
+    ) -> Arc<Self> {
         let srv = Arc::new(Self {
             snapshot,
             audit,
@@ -112,6 +137,7 @@ impl IngressServer {
             recorder,
             mirror_hub,
             conn_pool,
+            conn_mgr,
             hc_handles: Mutex::new(Vec::new()),
         });
         srv.restart_health_checkers();
@@ -169,6 +195,10 @@ impl IngressServer {
                         }
                         accept_res = tcp.accept() => {
                             let Ok((mut stream, peer_addr)) = accept_res else { continue; };
+                            let Ok(mut conn_permit) = srv.conn_mgr.admission().try_acquire(&lname, peer_addr.ip()) else {
+                                continue;
+                            };
+                            srv.conn_mgr.tune_tcp(&stream);
                             let local_addr = stream.local_addr().unwrap_or(addr);
                             let srv_c = Arc::clone(&srv);
                             let name = lname.clone();
@@ -176,12 +206,17 @@ impl IngressServer {
                             let use_pp = lcfg.proxy_protocol;
 
                             tokio::spawn(async move {
+                                let _conn_permit_guard = &mut conn_permit;
                                 srv_c.metrics.inc_conn();
                                 let srv_dec = Arc::clone(&srv_c);
                                 let mut client = ClientInfo::direct(peer_addr, local_addr);
 
                                 if use_pp {
                                     if let Some(pp_src) = parse_proxy_protocol_v1(&mut stream).await {
+                                        if _conn_permit_guard.rebind_real_ip(pp_src.ip()).is_err() {
+                                            srv_dec.metrics.dec_conn();
+                                            return;
+                                        }
                                         client.real_ip = pp_src.ip();
                                         client.ip_source = IpSource::ProxyProtocol;
                                     }
@@ -211,6 +246,7 @@ impl IngressServer {
                                     let _ = builder.serve_connection_with_upgrades(io, svc).await;
                                 }
                                 srv_dec.metrics.dec_conn();
+                                drop(conn_permit);
                             });
                         }
                     }
@@ -362,6 +398,46 @@ impl IngressServer {
             );
             return Ok(resp);
         }
+
+        // 4th-Tier Tenant Concurrency Quota (`tenants.<id>.max_conns` via `ferry-conn`)
+        let mut tenant_permit = match self.conn_mgr.admission().try_acquire_tenant(&tenant.id) {
+            Ok(tp) => tp,
+            Err(_) => {
+                let msg = format!(
+                    "tenant '{}' concurrent connection limit exceeded",
+                    tenant.id
+                );
+                ctx.audit_verdict = "BLOCK_TENANT_CONN_LIMIT".into();
+                ctx.response_status = Some(StatusCode::SERVICE_UNAVAILABLE);
+                let mut resp = simple_to_hyper(SimpleResponse::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    msg.clone(),
+                ));
+                self.finalize_and_record(
+                    &ctx,
+                    &mut tstate,
+                    503,
+                    "ING_CONN_LIMIT_EXCEEDED",
+                    Some(&msg),
+                    resp.headers_mut(),
+                );
+                self.metrics.record_request(
+                    &ctx.request_id,
+                    &ctx.tenant_id,
+                    "-",
+                    &ctx.client.real_ip.to_string(),
+                    &ctx.method,
+                    &ctx.host,
+                    &ctx.path,
+                    503,
+                    ctx.elapsed_ms(),
+                    ctx.bytes_in,
+                    0,
+                    Some("ING_CONN_LIMIT_EXCEEDED"),
+                );
+                return Ok(resp);
+            }
+        };
 
         // Stage 2 & 3: Route & Condition DSL matching
         let route_t0 = tstate.timeline.begin();
@@ -683,6 +759,7 @@ impl IngressServer {
                             &snap.timeouts,
                             &trace_ctx,
                             &node_id,
+                            tenant_permit.take(),
                         )
                         .await);
                 }
@@ -937,7 +1014,19 @@ impl IngressServer {
                                         resp.headers_mut(),
                                     );
                                     self.finish_logging(&route, &ctx, None).await;
-                                    resp.map(|b| b.boxed())
+                                    let tracked =
+                                        self.conn_mgr.registry().register(RegisterConnSpec {
+                                            protocol: ConnProtocol::SseStream,
+                                            direction: TrafficDirection::Ingress,
+                                            listener: ctx.listener_name.clone(),
+                                            tenant: ctx.tenant_id.clone(),
+                                            route_or_policy: ctx.route_name.clone(),
+                                            client_ip: ctx.client.real_ip,
+                                            auth_user: ctx.auth_user.clone(),
+                                            target: ctx.upstream_addr.clone().unwrap_or_default(),
+                                        });
+                                    let tp = tenant_permit.take();
+                                    resp.map(|b| TrackedStreamBody::new(b, tracked, tp).boxed())
                                 }
                                 BufferingMode::Buffered => {
                                     let xfer_t0 = tstate.timeline.begin();
@@ -1189,6 +1278,9 @@ impl IngressServer {
         resp_headers: &mut HeaderMap,
     ) {
         let total_ms = tstate.timeline.total_ms();
+        if status != 101 && self.conn_mgr.drain().is_draining() {
+            resp_headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
         if let Ok(v) = HeaderValue::from_str(&ctx.request_id) {
             resp_headers.insert(HeaderName::from_static("x-request-id"), v);
         }
@@ -1342,6 +1434,7 @@ impl IngressServer {
         timeouts: &ferry_config::TimeoutConfig,
         trace_ctx: &TraceContext,
         node_id: &str,
+        tenant_permit: Option<TenantPermit>,
     ) -> Response<ProxyBody> {
         // 1. Run Compliance Audit Hook before dialing upstream WebSocket
         let at0 = tstate.timeline.begin();
@@ -1441,6 +1534,7 @@ impl IngressServer {
             }
         };
 
+        self.conn_mgr.tune_tcp(&stream);
         let mut sender = match self
             .conn_pool
             .handshake_stream(stream, &target_addr, true)
@@ -1624,22 +1718,41 @@ impl IngressServer {
 
         let srv_c = Arc::clone(self);
         let route_c = Arc::clone(route);
+        let target_for_reg = target_addr.clone();
         tokio::spawn(async move {
+            let _tp = tenant_permit;
             let ws_t0 = tstate.timeline.begin();
             let upg_res = tokio::join!(hyper::upgrade::on(req), hyper::upgrade::on(up_resp));
             match upg_res {
                 (Ok(client_upgraded), Ok(upstream_upgraded)) => {
                     let mut c_io = TokioIo::new(client_upgraded);
                     let mut u_io = TokioIo::new(upstream_upgraded);
-                    let close_note =
-                        match tokio::io::copy_bidirectional(&mut c_io, &mut u_io).await {
-                            Ok((from_client, from_upstream)) => {
-                                ctx.bytes_in = from_client;
-                                ctx.bytes_out = from_upstream;
-                                format!("tx={from_client}B rx={from_upstream}B eof")
-                            }
-                            Err(e) => format!("io_error:{}", e.kind()),
-                        };
+                    let tracked = srv_c.conn_mgr.registry().register(RegisterConnSpec {
+                        protocol: ConnProtocol::WebSocket,
+                        direction: TrafficDirection::Ingress,
+                        listener: ctx.listener_name.clone(),
+                        tenant: ctx.tenant_id.clone(),
+                        route_or_policy: ctx.route_name.clone(),
+                        client_ip: ctx.client.real_ip,
+                        auth_user: ctx.auth_user.clone(),
+                        target: target_for_reg,
+                    });
+                    let rcfg = srv_c.conn_mgr.relay_config();
+                    let hard_stop = srv_c.conn_mgr.drain().subscribe_hard_stop();
+                    let outcome = relay_bidirectional_managed(
+                        &mut c_io,
+                        &mut u_io,
+                        &tracked,
+                        &rcfg,
+                        hard_stop,
+                    )
+                    .await;
+                    ctx.bytes_in = outcome.bytes_in;
+                    ctx.bytes_out = outcome.bytes_out;
+                    let close_note = format!(
+                        "tx={}B rx={}B {}",
+                        outcome.bytes_in, outcome.bytes_out, outcome.close_reason
+                    );
                     tstate.timeline.end_stage(
                         "websocket_tunnel",
                         ws_t0,

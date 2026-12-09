@@ -3,6 +3,7 @@ use crate::rbac::AdminRbac;
 use arc_swap::ArcSwap;
 use ferry_audit::{AuditEngine, AuditSpec, DlpMode, DlpSpec, FailMode, IcapConfig};
 use ferry_config::{AuditConfig, FerryConfig, FileConfigStore};
+use ferry_conn::{ConnLimits, ConnManager, ConnManagerSpec, RelayConfig, SocketTuneConfig};
 use ferry_core::{AtomicPosture, MetricsStore, ProxyError};
 use ferry_egress::{CompiledEgressSnapshot, EgressServer};
 use ferry_ingress::{CompiledIngressSnapshot, IngressServer};
@@ -12,6 +13,7 @@ use ferry_transport::{HttpKeepAlivePool, L4StreamManager};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -56,6 +58,55 @@ fn build_audit_engine(cfg: &AuditConfig, posture: Arc<AtomicPosture>) -> Arc<Aud
     ))
 }
 
+fn build_conn_manager_spec(cfg: &FerryConfig) -> ConnManagerSpec {
+    let mut listener_limits = HashMap::new();
+    for (name, l) in &cfg.listeners {
+        if let Some(mc) = l.max_conns.filter(|&v| v > 0) {
+            listener_limits.insert(name.clone(), mc);
+        }
+    }
+    for (name, l) in &cfg.egress.listeners {
+        if let Some(mc) = l.max_conns.filter(|&v| v > 0) {
+            listener_limits.insert(name.clone(), mc);
+        }
+    }
+    for (name, s) in &cfg.streams {
+        if let Some(mc) = s.max_conns.filter(|&v| v > 0) {
+            listener_limits.insert(name.clone(), mc);
+        }
+    }
+
+    let mut tenant_limits = HashMap::new();
+    for (name, t) in &cfg.tenants {
+        if let Some(mc) = t.max_conns.filter(|&v| v > 0) {
+            tenant_limits.insert(name.clone(), mc);
+        }
+    }
+
+    let c = &cfg.connections;
+    ConnManagerSpec {
+        limits: ConnLimits {
+            max_global_conns: c.max_global_conns,
+            soft_watermark_ratio: c.soft_watermark_ratio,
+            max_conns_per_ip: c.max_conns_per_ip,
+            listener_limits,
+            tenant_limits,
+        },
+        tuner: SocketTuneConfig {
+            tcp_nodelay: c.tcp_nodelay,
+            keepalive_idle_secs: c.tcp_keepalive_idle_secs,
+            keepalive_interval_secs: c.tcp_keepalive_interval_secs,
+            keepalive_retries: c.tcp_keepalive_retries,
+        },
+        relay: RelayConfig {
+            buffer_size_bytes: c.relay_buffer_size_bytes,
+            idle_timeout_secs: c.idle_timeout_secs,
+            max_lifetime_secs: c.max_lifetime_secs,
+        },
+        drain_healthcheck_503: c.drain_healthcheck_503,
+    }
+}
+
 pub struct FerryEngine {
     ingress_snapshot: Arc<ArcSwap<CompiledIngressSnapshot>>,
     egress_snapshot: Arc<ArcSwap<CompiledEgressSnapshot>>,
@@ -69,6 +120,7 @@ pub struct FerryEngine {
     recorder: Arc<FlightRecorder>,
     mirror_hub: Arc<MirrorStatsHub>,
     conn_pool: Arc<HttpKeepAlivePool>,
+    conn_mgr: Arc<ConnManager>,
 }
 
 impl FerryEngine {
@@ -81,6 +133,7 @@ impl FerryEngine {
         ));
         let mirror_hub = Arc::new(MirrorStatsHub::default());
         let conn_pool = Arc::new(HttpKeepAlivePool::default());
+        let conn_mgr = Arc::new(ConnManager::new(build_conn_manager_spec(&cfg)));
         let rbac_compiled = Arc::new(AdminRbac::compile(&cfg.admin)?);
         let audit = build_audit_engine(&cfg.audit, Arc::clone(&posture));
         let audit_engine = Arc::new(ArcSwap::from(audit));
@@ -105,21 +158,23 @@ impl FerryEngine {
         let admin_rbac = ArcSwap::from(rbac_compiled);
         let l4_manager = ArcSwap::from(l4_compiled);
 
-        let ingress_server = IngressServer::with_full_runtime(
+        let ingress_server = IngressServer::with_conn_manager(
             Arc::clone(&ingress_snapshot),
             Arc::clone(&audit_engine),
             Arc::clone(&metrics),
             Arc::clone(&recorder),
             Arc::clone(&mirror_hub),
             Arc::clone(&conn_pool),
+            Arc::clone(&conn_mgr),
         );
-        let egress_server = EgressServer::with_full_runtime(
+        let egress_server = EgressServer::with_conn_manager(
             Arc::clone(&egress_snapshot),
             Arc::clone(&audit_engine),
             Arc::clone(&metrics),
             Arc::clone(&recorder),
             Arc::clone(&mirror_hub),
             Arc::clone(&conn_pool),
+            Arc::clone(&conn_mgr),
         );
 
         Ok(Arc::new(Self {
@@ -135,6 +190,7 @@ impl FerryEngine {
             recorder,
             mirror_hub,
             conn_pool,
+            conn_mgr,
         }))
     }
 
@@ -170,6 +226,10 @@ impl FerryEngine {
         &self.conn_pool
     }
 
+    pub fn conn_manager(&self) -> &Arc<ConnManager> {
+        &self.conn_mgr
+    }
+
     pub fn admin_rbac(&self) -> Arc<AdminRbac> {
         self.admin_rbac.load_full()
     }
@@ -201,6 +261,8 @@ impl FerryEngine {
         )?);
 
         self.recorder.update_limits(trace_max, trace_slow);
+        self.conn_mgr
+            .update_spec(build_conn_manager_spec(&ingress_compiled.config));
         self.ingress_snapshot.store(Arc::clone(&ingress_compiled));
         self.egress_snapshot.store(egress_compiled);
         self.audit_engine.store(new_audit);
@@ -235,7 +297,10 @@ impl FerryEngine {
         tasks.extend(self.egress_server.spawn_listeners(&shutdown_rx)?);
 
         // 2b. L4 TCP/UDP transparent stream proxies (`ferry-transport::l4`)
-        tasks.extend(self.l4_streams().spawn_listeners(&shutdown_rx)?);
+        tasks.extend(self.l4_streams().spawn_listeners(&self.conn_mgr, &shutdown_rx)?);
+
+        // 2c. Long-connection 5s coarse IdleReaper (`ferry-conn`)
+        tasks.push(self.conn_mgr.spawn_reaper(&shutdown_rx));
 
         // 3. Embedded Admin UI & Prometheus `/metrics`
         if let Some(admin_addr_str) = snap.config.basic.admin_addr.clone() {
@@ -313,9 +378,91 @@ impl FerryEngine {
                 break;
             }
         }
+
+        // Enter Draining state: Wait up to `graceful_shutdown_secs` for active long connections (WebSocket/SSE/CONNECT/L4)
+        self.conn_mgr.drain().begin_drain();
+        let drain_secs = self.snapshot().config.basic.graceful_shutdown_secs;
+        if drain_secs > 0 && !self.conn_mgr.registry().is_empty() {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(drain_secs);
+            while !self.conn_mgr.registry().is_empty() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        self.conn_mgr.drain().terminate();
+
         for t in tasks {
             t.abort();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferry_conn::{ConnProtocol, KillFilter, KillReason, RegisterConnSpec};
+    use ferry_core::TrafficDirection;
+
+    #[test]
+    fn test_engine_conn_manager_limits_drain_and_prometheus() {
+        let raw = r#"
+[basic]
+name = "ferry-conn-unit"
+
+[connections]
+max_global_conns = 50000
+soft_watermark_ratio = 0.85
+max_conns_per_ip = 128
+relay_buffer_size_bytes = 4096
+idle_timeout_secs = 180
+drain_healthcheck_503 = true
+kill_on_lockdown = true
+
+[listeners.http]
+addr = "127.0.0.1:18080"
+max_conns = 20000
+
+[tenants.acme]
+hosts = ["ws.acme.test"]
+max_conns = 2
+"#;
+        let cfg: FerryConfig = toml::from_str(raw).unwrap();
+        let engine = FerryEngine::new(cfg).unwrap();
+        let cm = engine.conn_manager();
+        assert_eq!(cm.stats().admission.global_limit, 50000);
+        assert!(!cm.drain().should_fail_healthcheck());
+
+        // Register a mock WebSocket connection & verify Prometheus metrics
+        let tracked = cm.registry().register(RegisterConnSpec {
+            protocol: ConnProtocol::WebSocket,
+            direction: TrafficDirection::Ingress,
+            listener: "http".into(),
+            tenant: "acme".into(),
+            route_or_policy: Some("ws".into()),
+            client_ip: "203.0.113.77".parse().unwrap(),
+            auth_user: None,
+            target: "10.0.0.1:8080".into(),
+        });
+        tracked.add_bytes_in(1024);
+        let prom = cm.render_prometheus();
+        assert!(prom.contains("ferry_conn_global_limit 50000"));
+        assert!(prom.contains("ferry_conn_active{protocol=\"websocket\"} 1"));
+
+        // Lockdown kill-switch & graceful drain state transition
+        assert_eq!(
+            cm.registry().kill_matching(
+                &KillFilter {
+                    all: true,
+                    ..Default::default()
+                },
+                KillReason::SecurityLockdown
+            ),
+            1
+        );
+        assert_eq!(*tracked.subscribe_kill().borrow(), Some(KillReason::SecurityLockdown));
+        assert!(cm.drain().begin_drain());
+        assert!(cm.drain().should_fail_healthcheck());
+        drop(tracked);
+        assert_eq!(cm.registry().len(), 0);
     }
 }

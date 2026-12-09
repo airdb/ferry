@@ -10,6 +10,7 @@ bytes.workspace = true
 ferry-audit.workspace = true
 ferry-cache.workspace = true
 ferry-config.workspace = true
+ferry-conn.workspace = true
 ferry-core.workspace = true
 ferry-expr.workspace = true
 ferry-mirror.workspace = true

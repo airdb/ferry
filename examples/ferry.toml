@@ -28,6 +28,24 @@ upstream_first_byte_secs = 30
 upstream_read_secs = 60
 
 # ==============================================================================
+# LONG-LIVED CONNECTION GOVERNANCE (`ferry-conn` · 50,000 Single-Node Baseline)
+# Governs WebSocket (101 Upgrade), AI SSE Streams, HTTPS CONNECT & L4 TCP/UDP
+# ==============================================================================
+[connections]
+max_global_conns = 50000          # Fits standard container `ulimit -n 65535`
+soft_watermark_ratio = 0.85       # Halves idle_timeout_secs above 85% load
+max_conns_per_ip = 512
+tcp_nodelay = true
+tcp_keepalive_idle_secs = 60
+tcp_keepalive_interval_secs = 15
+tcp_keepalive_retries = 3
+relay_buffer_size_bytes = 4096    # 4KB x 2 = 8KB per active bidirectional tunnel
+idle_timeout_secs = 300
+max_lifetime_secs = 0             # 0 = unlimited
+drain_healthcheck_503 = true      # `/ping` returns 503 during rolling drain
+kill_on_lockdown = false          # Set true to drop active tunnels on SecurityPosture=lockdown
+
+# ==============================================================================
 # GEOIP / MULTINATIONAL REGION MAPPING (by country / region)
 # ==============================================================================
 [geo]

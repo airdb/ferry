@@ -8,6 +8,7 @@ license.workspace = true
 bytes.workspace = true
 dashmap.workspace = true
 ferry-config.workspace = true
+ferry-conn.workspace = true
 ferry-core.workspace = true
 ferry-router.workspace = true
 ferry-upstream.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "ferry-conn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+dashmap.workspace = true
+ferry-core.workspace = true
+hyper.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+tracing.workspace = true

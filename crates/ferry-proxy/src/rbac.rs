@@ -51,6 +51,8 @@ impl AdminRole {
                 matches!(
                     (method.as_str(), path),
                     ("POST", "/api/cache/purge")
+                        | ("POST", "/api/conns/kill")
+                        | ("POST", "/api/conns/drain")
                         | ("POST", "/api/simulate")
                         | ("POST", "/api/ingress/simulate")
                         | ("POST", "/api/egress/simulate")
@@ -65,6 +67,7 @@ impl AdminRole {
                 matches!(
                     (method.as_str(), path),
                     ("POST", "/api/security/posture")
+                        | ("POST", "/api/conns/kill")
                         | ("POST", "/api/simulate")
                         | ("POST", "/api/ingress/simulate")
                         | ("POST", "/api/egress/simulate")
@@ -285,10 +288,11 @@ fn mask_token(tok: &str) -> String {
 fn required_role_hint(method: &Method, path: &str) -> &'static str {
     match (method.as_str(), path) {
         ("POST", "/api/security/posture") => "requires role 'sec' or 'admin'",
-        ("POST", "/api/cache/purge") | ("DELETE", "/api/mirror/diffs") => {
-            "requires role 'ops' or 'admin'"
-        }
-        ("POST", "/api/simulate")
+        ("POST", "/api/cache/purge")
+        | ("POST", "/api/conns/drain")
+        | ("DELETE", "/api/mirror/diffs") => "requires role 'ops' or 'admin'",
+        ("POST", "/api/conns/kill")
+        | ("POST", "/api/simulate")
         | ("POST", "/api/ingress/simulate")
         | ("POST", "/api/egress/simulate")
         | ("DELETE", "/api/traces") => "requires role 'ops', 'sec', or 'admin'",
@@ -409,6 +413,18 @@ mod tests {
         assert!(matches!(
             rbac.verify(&Method::POST, "/api/security/posture", &sec_hdr),
             AuthVerdict::Allow(ref p) if p.role == AdminRole::Sec && p.subject == "user:soc_lead"
+        ));
+        assert!(matches!(
+            rbac.verify(&Method::POST, "/api/conns/kill", &sec_hdr),
+            AuthVerdict::Allow(ref p) if p.role == AdminRole::Sec
+        ));
+        assert!(matches!(
+            rbac.verify(&Method::POST, "/api/conns/drain", &sec_hdr),
+            AuthVerdict::Forbidden { .. }
+        ));
+        assert!(matches!(
+            rbac.verify(&Method::POST, "/api/conns/drain", &ops_hdr),
+            AuthVerdict::Allow(ref p) if p.role == AdminRole::Ops
         ));
         assert!(matches!(
             rbac.verify(&Method::POST, "/api/cache/purge", &sec_hdr),

@@ -417,6 +417,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferry-conn"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "dashmap",
+ "ferry-core",
+ "hyper",
+ "parking_lot",
+ "serde",
+ "socket2",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ferry-core"
 version = "0.1.0"
 dependencies = [
@@ -437,6 +452,7 @@ dependencies = [
  "anyhow",
  "clap",
  "ferry-config",
+ "ferry-conn",
  "ferry-proxy",
  "ferry-trace",
  "serde_json",
@@ -451,6 +467,7 @@ dependencies = [
  "bytes",
  "ferry-audit",
  "ferry-config",
+ "ferry-conn",
  "ferry-core",
  "ferry-escaper",
  "ferry-expr",
@@ -514,6 +531,7 @@ dependencies = [
  "ferry-audit",
  "ferry-cache",
  "ferry-config",
+ "ferry-conn",
  "ferry-core",
  "ferry-expr",
  "ferry-mirror",
@@ -597,6 +615,7 @@ dependencies = [
  "bytes",
  "ferry-audit",
  "ferry-config",
+ "ferry-conn",
  "ferry-core",
  "ferry-egress",
  "ferry-ingress",
@@ -662,6 +681,7 @@ dependencies = [
  "bytes",
  "dashmap",
  "ferry-config",
+ "ferry-conn",
  "ferry-core",
  "ferry-router",
  "ferry-upstream",

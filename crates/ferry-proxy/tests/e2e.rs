@@ -721,3 +721,212 @@ upstream = "backend"
     let _ = tx.send(true);
     let _ = srv_handle.await;
 }
+
+#[tokio::test]
+async fn test_ferry_conn_live_registry_kill_and_graceful_drain() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Persistent WebSocket echo backend that keeps the upgraded tunnel open across multiple frames
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_upstream_addr = ws_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = ws_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| async move {
+                    let is_ws = req
+                        .headers()
+                        .get(http::header::UPGRADE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.eq_ignore_ascii_case("websocket"))
+                        .unwrap_or(false);
+                    if is_ws {
+                        tokio::spawn(async move {
+                            if let Ok(upgraded) = hyper::upgrade::on(req).await {
+                                let mut uio = TokioIo::new(upgraded);
+                                let mut buf = [0u8; 256];
+                                loop {
+                                    match uio.read(&mut buf).await {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(n) => {
+                                            let reply = format!(
+                                                "live:{}",
+                                                String::from_utf8_lossy(&buf[..n])
+                                            );
+                                            if uio.write_all(reply.as_bytes()).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        let resp = Response::builder()
+                            .status(StatusCode::SWITCHING_PROTOCOLS)
+                            .header(http::header::CONNECTION, "Upgrade")
+                            .header(http::header::UPGRADE, "websocket")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+                        return Ok::<_, std::convert::Infallible>(resp);
+                    }
+                    Ok::<_, std::convert::Infallible>(Response::new(Full::new(
+                        Bytes::from_static(b"plain-ok"),
+                    )))
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+
+    let proxy_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_probe.local_addr().unwrap();
+    drop(proxy_probe);
+
+    let admin_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_probe.local_addr().unwrap();
+    drop(admin_probe);
+
+    let cfg_toml = format!(
+        r#"
+[basic]
+name = "ferry-conn-e2e"
+graceful_shutdown_secs = 2
+admin_addr = "{admin_addr}"
+
+[connections]
+max_global_conns = 50000
+max_conns_per_ip = 64
+relay_buffer_size_bytes = 4096
+idle_timeout_secs = 120
+drain_healthcheck_503 = true
+
+[listeners.http]
+addr = "{proxy_addr}"
+
+[tenants.acme_ws]
+hosts = ["live.acme.test"]
+max_conns = 1
+
+[upstreams.ws_pool]
+type = "upstream_pool"
+targets = [{{ addr = "{ws_upstream_addr}", weight = 10 }}]
+
+[routes.ws_route]
+listener = "http"
+tenant = "acme_ws"
+hosts = ["live.acme.test"]
+path_prefix = "/"
+upstream = "ws_pool"
+"#
+    );
+
+    let cfg: FerryConfig = toml::from_str(&cfg_toml).unwrap();
+    let engine = FerryEngine::new(cfg).unwrap();
+    let (tx, rx) = watch::channel(false);
+    let srv_eng = Arc::clone(&engine);
+    let srv_handle = tokio::spawn(async move {
+        let _ = srv_eng.serve(None, rx).await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    // 1. Open persistent WebSocket connection and keep it alive!
+    let mut ws_sock = TcpStream::connect(proxy_addr).await.unwrap();
+    let hs = "GET /ws/agent HTTP/1.1\r\nHost: live.acme.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    ws_sock.write_all(hs.as_bytes()).await.unwrap();
+    let mut hdr_buf = [0u8; 512];
+    let hn = ws_sock.read(&mut hdr_buf).await.unwrap();
+    assert!(String::from_utf8_lossy(&hdr_buf[..hn]).starts_with("HTTP/1.1 101"));
+
+    // Send frame while socket stays OPEN
+    ws_sock.write_all(b"agent-heartbeat").await.unwrap();
+    let mut fbuf = [0u8; 128];
+    let fn_read = ws_sock.read(&mut fbuf).await.unwrap();
+    assert_eq!(&fbuf[..fn_read], b"live:agent-heartbeat");
+
+    // 2. While WebSocket is OPEN, verify real-time visibility in `GET /api/conns`!
+    let (st, _, conns_body) = send_http(admin_addr, "GET", "/api/conns", &[]).await;
+    assert_eq!(st, StatusCode::OK);
+    let conns_json: serde_json::Value = serde_json::from_str(&conns_body).unwrap();
+    assert_eq!(conns_json["active_total"], 1);
+    let item = &conns_json["items"][0];
+    let conn_id = item["conn_id"].as_u64().unwrap();
+    assert_eq!(item["protocol"], "websocket");
+    assert_eq!(item["tenant"], "acme_ws");
+    assert_eq!(item["bytes_in"], 15);  // "agent-heartbeat".len()
+    assert_eq!(item["bytes_out"], 20); // "live:agent-heartbeat".len()
+
+    // 3. Tenant `max_conns = 1` rejects a 2nd concurrent request on `live.acme.test` with 503!
+    let (st_cap, hdrs_cap, _) =
+        send_http(proxy_addr, "GET", "/hello", &[("Host", "live.acme.test")]).await;
+    assert_eq!(st_cap, StatusCode::SERVICE_UNAVAILABLE);
+    let ps_hdr = hdrs_cap
+        .get("proxy-status")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ps_hdr.contains("ING_CONN_LIMIT_EXCEEDED"), "got: {ps_hdr}");
+
+    // 4. Kill active WebSocket tunnel in-flight via `POST /api/conns/kill`!
+    let admin_stream = TcpStream::connect(admin_addr).await.unwrap();
+    let (mut admin_sender, admin_conn) =
+        hyper::client::conn::http1::handshake(TokioIo::new(admin_stream))
+            .await
+            .unwrap();
+    tokio::spawn(async move {
+        let _ = admin_conn.await;
+    });
+    let kill_req = Request::builder()
+        .method("POST")
+        .uri("/api/conns/kill")
+        .header("Content-Type", "application/json")
+        .body(Full::new(Bytes::from(format!("{{\"conn_id\":{conn_id}}}"))))
+        .unwrap();
+    let kill_resp = admin_sender.send_request(kill_req).await.unwrap();
+    assert_eq!(kill_resp.status(), StatusCode::OK);
+    let kill_body = kill_resp.into_body().collect().await.unwrap().to_bytes();
+    let kill_json: serde_json::Value = serde_json::from_slice(&kill_body).unwrap();
+    assert_eq!(kill_json["killed"], 1);
+
+    // Client WebSocket observes immediate EOF after admin kill!
+    let eof_n = ws_sock.read(&mut fbuf).await.unwrap_or(0);
+    assert_eq!(eof_n, 0);
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    // Now that the WebSocket closed & released its TenantPermit, plain HTTP succeeds again!
+    let (st_ok, _, ok_body) =
+        send_http(proxy_addr, "GET", "/hello", &[("Host", "live.acme.test")]).await;
+    assert_eq!(st_ok, StatusCode::OK);
+    assert_eq!(ok_body, "plain-ok");
+
+    // 5. Trigger graceful drain (`POST /api/conns/drain`) -> `/ping` returns 503 & HTTP injects `Connection: close`!
+    let drain_req = Request::builder()
+        .method("POST")
+        .uri("/api/conns/drain")
+        .header("Content-Type", "application/json")
+        .body(Full::new(Bytes::from_static(b"{}")))
+        .unwrap();
+    let drain_resp = admin_sender.send_request(drain_req).await.unwrap();
+    assert_eq!(drain_resp.status(), StatusCode::OK);
+
+    let (ping_st, _, ping_body) = send_http(admin_addr, "GET", "/ping", &[]).await;
+    assert_eq!(ping_st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(ping_body, "draining");
+
+    let (st_draining, hdrs_draining, _) =
+        send_http(proxy_addr, "GET", "/hello", &[("Host", "live.acme.test")]).await;
+    assert_eq!(st_draining, StatusCode::OK);
+    assert_eq!(
+        hdrs_draining
+            .get(http::header::CONNECTION)
+            .and_then(|v| v.to_str().ok()),
+        Some("close")
+    );
+
+    let _ = tx.send(true);
+    let _ = srv_handle.await;
+}

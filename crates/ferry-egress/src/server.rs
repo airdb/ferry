@@ -4,6 +4,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use bytes::Bytes;
 use ferry_audit::{AuditDecision, AuditEngine};
+use ferry_conn::{relay_bidirectional_managed, ConnManager, ConnProtocol, RegisterConnSpec};
 use ferry_core::{
     ClientInfo, MetricsStore, PluginAction, ProxyError, RequestContext, SimpleResponse,
     TrafficDirection,
@@ -39,6 +40,7 @@ pub struct EgressServer {
     recorder: Arc<FlightRecorder>,
     mirror_hub: Arc<MirrorStatsHub>,
     conn_pool: Arc<HttpKeepAlivePool>,
+    conn_mgr: Arc<ConnManager>,
 }
 
 struct EgressTraceState {
@@ -110,6 +112,26 @@ impl EgressServer {
         mirror_hub: Arc<MirrorStatsHub>,
         conn_pool: Arc<HttpKeepAlivePool>,
     ) -> Arc<Self> {
+        Self::with_conn_manager(
+            snapshot,
+            audit,
+            metrics,
+            recorder,
+            mirror_hub,
+            conn_pool,
+            Arc::new(ConnManager::default()),
+        )
+    }
+
+    pub fn with_conn_manager(
+        snapshot: Arc<ArcSwap<CompiledEgressSnapshot>>,
+        audit: Arc<ArcSwap<AuditEngine>>,
+        metrics: Arc<MetricsStore>,
+        recorder: Arc<FlightRecorder>,
+        mirror_hub: Arc<MirrorStatsHub>,
+        conn_pool: Arc<HttpKeepAlivePool>,
+        conn_mgr: Arc<ConnManager>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             snapshot,
             audit,
@@ -117,6 +139,7 @@ impl EgressServer {
             recorder,
             mirror_hub,
             conn_pool,
+            conn_mgr,
         })
     }
 
@@ -152,10 +175,15 @@ impl EgressServer {
                         }
                         accept_res = tcp.accept() => {
                             let Ok((stream, peer_addr)) = accept_res else { continue; };
+                            let Ok(conn_permit) = srv.conn_mgr.admission().try_acquire(&name, peer_addr.ip()) else {
+                                continue;
+                            };
+                            srv.conn_mgr.tune_tcp(&stream);
                             let local_addr = stream.local_addr().unwrap_or(addr);
                             let srv_c = Arc::clone(&srv);
                             let name_c = name.clone();
                             tokio::spawn(async move {
+                                let _conn_permit = conn_permit;
                                 srv_c.metrics.inc_conn();
                                 let srv_dec = Arc::clone(&srv_c);
                                 let io = TokioIo::new(stream);
@@ -672,6 +700,7 @@ impl EgressServer {
                 }
             };
             let upstream_stream = dial_outcome.stream;
+            self.conn_mgr.tune_tcp(&upstream_stream);
             ctx.upstream_addr = tstate.dialed_addr.clone();
 
             let mut resp = Response::builder()
@@ -705,15 +734,29 @@ impl EgressServer {
                     Ok(upgraded) => {
                         let mut client_io = TokioIo::new(upgraded);
                         let mut up_io = upstream_stream;
-                        let close_reason =
-                            match tokio::io::copy_bidirectional(&mut client_io, &mut up_io).await {
-                                Ok((from_client, from_server)) => {
-                                    ctx.bytes_in = from_client;
-                                    ctx.bytes_out = from_server;
-                                    "eof_clean".to_string()
-                                }
-                                Err(e) => format!("io_error:{}", e.kind()),
-                            };
+                        let tracked = srv_c.conn_mgr.registry().register(RegisterConnSpec {
+                            protocol: ConnProtocol::EgressConnect,
+                            direction: TrafficDirection::Egress,
+                            listener: ctx.listener_name.clone(),
+                            tenant: ctx.tenant_id.clone(),
+                            route_or_policy: Some(pol_c.name.clone()),
+                            client_ip: ctx.client.real_ip,
+                            auth_user: ctx.auth_user.clone(),
+                            target: format_host_port(&tstate.dst_host, tstate.dst_port),
+                        });
+                        let rcfg = srv_c.conn_mgr.relay_config();
+                        let hard_stop = srv_c.conn_mgr.drain().subscribe_hard_stop();
+                        let outcome = relay_bidirectional_managed(
+                            &mut client_io,
+                            &mut up_io,
+                            &tracked,
+                            &rcfg,
+                            hard_stop,
+                        )
+                        .await;
+                        ctx.bytes_in = outcome.bytes_in;
+                        ctx.bytes_out = outcome.bytes_out;
+                        let close_reason = outcome.close_reason;
                         tstate.close_reason = Some(close_reason.clone());
                         tstate.timeline.end_stage(
                             "tunnel_relay",
@@ -1130,6 +1173,9 @@ impl EgressServer {
         detail: Option<&str>,
         resp_headers: &mut HeaderMap,
     ) {
+        if self.conn_mgr.drain().is_draining() {
+            resp_headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
         let total_ms = tstate.timeline.total_ms();
         let next_hop_str = tstate
             .dialed_addr

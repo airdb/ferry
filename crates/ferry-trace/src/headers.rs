@@ -18,6 +18,8 @@ pub fn rfc9209_error_token(reason_code: &str) -> &'static str {
         | "EGR_ESCAPER_DENY" => "access_denied",
         "ING_RATE_LIMITED"
         | "EGR_RATE_LIMITED"
+        | "ING_CONN_LIMIT_EXCEEDED"
+        | "EGR_CONN_LIMIT_EXCEEDED"
         | "ING_LLM_TPM_LIMITED"
         | "ING_LLM_RPM_LIMITED"
         | "EGR_LLM_TPM_LIMITED"
