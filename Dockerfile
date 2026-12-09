@@ -23,6 +23,7 @@ RUN apt-get update \
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ferry-core/Cargo.toml crates/ferry-core/Cargo.toml
 COPY crates/ferry-conn/Cargo.toml crates/ferry-conn/Cargo.toml
+COPY crates/ferry-fingerprint/Cargo.toml crates/ferry-fingerprint/Cargo.toml
 COPY crates/ferry-expr/Cargo.toml crates/ferry-expr/Cargo.toml
 COPY crates/ferry-router/Cargo.toml crates/ferry-router/Cargo.toml
 COPY crates/ferry-config/Cargo.toml crates/ferry-config/Cargo.toml

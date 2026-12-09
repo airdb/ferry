@@ -21,6 +21,7 @@
   - **Prompt / 敏感数据出境 DLP 防泄漏（联动 `ferry-audit`）**：支持 `block`、`mask`（原位替换为 `[REDACTED:OPENAI_KEY]` / `[REDACTED:CREDIT_CARD]` 等后安全放行）与 `audit_only`（战时自动提级为 `block`），内置 OpenAI/Anthropic/GitHub/AWS/PEM 私钥、Luhn 校验银行卡、ISO 7064 Mod 11-2 校验二代身份证及 Prompt 注入检测，所有命中实时记入 `ferry-audit` SHA-256 防篡改哈希链。
   - **Token 级配额限流（TPM / RPM）与多模型自动 Failover**：内置零依赖 BPE Token 估算 + 响应 `usage.total_tokens` 真实消耗差额回冲对账（`llm_quota`），搭配 `lb = "priority_failover"` 按优先级自动在 `429` / `503` / 超时时切换至备用模型集群并原位重写 JSON `"model"`、`Host` 与 `Authorization` 头。
 - **L4 TCP/UDP 透明四层转发与全算法响应压缩**：支持 `[streams.*]` 四层 TCP（含出向 `PROXY protocol v1` 真实 IP 注入）与 UDP 会话级透明代理；内置 `zstd` / `br` (`Brotli`) / `gzip` (`Accept-Encoding` Q 值协商) 动态响应压缩（`compress`）。
+- **多维流量与设备指纹治理 (`ferry-fingerprint`)**：零 C 库依赖、零解密损耗的跨层被动指纹引擎：入站 TLS 通过 `PrefixedStream` 首包零拷贝嗅探提取完整 `JA3` + 抗 Chrome 扩展随机化的 **`JA4`**，出站 `HTTPS CONNECT` 与 L4 TCP **无需 MITM 解密**即可旁路识别隧道首包明文 `ClientHello` `JA4`，HTTP 层按原始 Header 顺序计算 **`JA4H`**；内置跨层伪装检测（识别顶着浏览器 UA 的 Python/curl/Go 脚本 `ua_tls_mismatch`、`sec_ch_mismatch` 及 `TLS SNI != HTTP Host` 域前置攻击 `421`），原生接入 `fp.*` Condition DSL、按 `JA4` 分布式代理池限流、`ferry-waf` 战时加权与 `X-Ferry-Fp-*` 回源风控头透传。
 - **单节点 5 万级长连接全生命周期治理 (`ferry-conn`)**：面向 WebSocket (`101 Upgrade`)、AI SSE 流式响应 (`BufferingMode::Streaming`)、出站 `HTTPS CONNECT` 隧道与四层 `L4 TCP/UDP` 的统一长连接底座：内置四级原子准入配额（`Global 50K -> Listener -> ClientIP -> Tenant` + 85% 软水位提前淘汰冷连接）、跨平台 `TCP_NODELAY` & `SO_KEEPALIVE` 半开死链探测、4KB×2 紧凑缓冲 `ManagedRelay`（5 万长连接仅占 ~400MB 缓冲，在途实时刷新双向字节计数）、亚毫秒级按 ID/IP/租户/协议精准强杀（`ferry-ctl conn kill`）及 `/ping -> 503 draining` 零中断滚动摘流（`ferry-ctl conn drain`）。
 - **高性能上游连接池 (`HttpKeepAlivePool`)**：Ingress 与 Egress 共享按目标隔离的 LIFO HTTP/1.1 Keep-Alive 连接池，自动启用 `TCP_NODELAY`，并发空闲断连透明重拨，消除高频 TCP 三次握手开销。
 - **红蓝对抗与主动纵深防御**：内置 `ferry-waf` 评分引擎、4 级原子安全态势 (`Normal` / `Alert` / `Wartime` / `Lockdown` 0ms 切换)、诱捕蜜罐与 Tarpit 迟滞 (`HoneypotPlugin`)、宿主机防火墙联动 (`ferry-fw`) 以及一键紫队攻防演练 (`ferry-ctl drill`)。
@@ -54,16 +55,17 @@ flowchart LR
 
 ---
 
-## 2. Workspace 架构矩阵（18 Crates + 3 Binaries）
+## 2. Workspace 架构矩阵（19 Crates + 3 Binaries）
 
 | 模块路径 | 职责说明 |
 | :--- | :--- |
 | `bin/ferry` | 网关主进程二进制（支持 `-c ferry.toml`、`--test` 预检、`SIGHUP` + mtime 零停机 `ArcSwap` 热重载） |
-| `bin/ferry-ctl` | 运维与紫队诊断 CLI（`test`、`simulate`、`ping`、`drill`、`trace`、`trace-token`、`tap`、`conn` 长连接治理） |
+| `bin/ferry-ctl` | 运维与紫队诊断 CLI（`test`、`simulate`、`ping`、`drill`、`trace`、`trace-token`、`tap`、`conn`、`fp` 指纹统计） |
 | `bin/ferry-fw` | 宿主机防火墙联动守护工具（对接 Linux `nftables` / macOS `pf` 下发恶意 IP 封禁） |
-| `crates/ferry-core` | 核心上下文 `RequestContext`、`ProxyError`、原子指标库 `MetricsStore` 与四级安全态势 `AtomicPosture` |
+| `crates/ferry-core` | 核心上下文 `RequestContext`、`FingerprintInfo`、`ProxyError`、`MetricsStore` 与四级安全态势 `AtomicPosture` |
 | `crates/ferry-config` | 双域 TOML Schema、`env://` / `file://` 凭据解析与跨对象引用静态校验器 |
 | `crates/ferry-conn` | 长连接全生命周期治理引擎（5 万级四级并发准入、OS TCP Keepalive、`ConnRegistry` 活跃表、4KB×2 `ManagedRelay`、`TrackedStreamBody`、精准 Kill 与滚动 Drain） |
+| `crates/ferry-fingerprint` | 多维被动流量与设备指纹引擎（`PrefixedStream` 零拷贝 `ClientHello` 嗅探、`JA3`/`JA4`/`JA4H`、UA/TLS 伪装与域前置检测、`FpStatsHub`） |
 | `crates/ferry-expr` | 预编译类型化路由/插件条件表达式引擎（Condition DSL，请求热路径零字符串解析） |
 | `crates/ferry-router` | 反向域名后缀字典树（`DomainTrie`）、路径前缀树、CIDR 最长前缀匹配（IPv4/IPv6 LPM）与 GeoIP 解析 |
 | `crates/ferry-transport` | Rustls 动态 SNI、`PROXY protocol v1` 可信真实 IP 提取、以及 LIFO `HttpKeepAlivePool` 上游连接池 |
@@ -168,6 +170,9 @@ curl -X POST http://127.0.0.1:9090/api/security/posture \
 ./target/debug/ferry-ctl conn ls --admin 127.0.0.1:9090 --sort bytes
 ./target/debug/ferry-ctl conn kill --admin 127.0.0.1:9090 --ip 203.0.113.45
 ./target/debug/ferry-ctl conn drain --admin 127.0.0.1:9090
+
+# 查看全站 TLS JA4 / HTTP JA4H 指纹分布、客户端家族占比与伪装异常统计
+./target/debug/ferry-ctl fp stats --admin 127.0.0.1:9090
 ```
 
 ### 4.4 Admin 控制面四角色 RBAC (`[admin]`)

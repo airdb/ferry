@@ -1,0 +1,14 @@
+[package]
+name = "ferry-fingerprint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+dashmap.workspace = true
+ferry-core.workspace = true
+http.workspace = true
+serde.workspace = true
+sha2.workspace = true
+tokio.workspace = true

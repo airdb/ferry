@@ -930,3 +930,235 @@ upstream = "ws_pool"
     let _ = tx.send(true);
     let _ = srv_handle.await;
 }
+
+#[tokio::test]
+async fn test_ferry_fingerprint_ja4h_upstream_injection_and_egress_connect_ja4_sniff() {
+    use ferry_fingerprint::build_synthetic_client_hello;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. Mock Ingress backend that echoes back the gateway-injected `X-Ferry-Fp-*` headers
+    let ing_backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ing_backend_addr = ing_backend.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = ing_backend.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| async move {
+                    let fam = req
+                        .headers()
+                        .get("x-ferry-fp-family")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("-");
+                    let ja4h = req
+                        .headers()
+                        .get("x-ferry-fp-ja4h")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("-");
+                    let out = serde_json::json!({
+                        "family": fam,
+                        "ja4h": ja4h,
+                    });
+                    Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(
+                        serde_json::to_vec(&out).unwrap(),
+                    ))))
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    // 2. Mock TLS destination server for Egress HTTPS CONNECT tunnel (keeps socket open so we can inspect live JA4!)
+    let tls_dest = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_dest_addr = tls_dest.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = tls_dest.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                if let Ok(n) = sock.read(&mut buf).await {
+                    if n > 0 {
+                        let _ = sock.write_all(b"server-hello-ack").await;
+                    }
+                }
+                // Hold connection open briefly so Admin `/api/conns` can inspect live JA4
+                let _ = sock.read(&mut buf).await;
+            });
+        }
+    });
+
+    let proxy_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_probe.local_addr().unwrap();
+    drop(proxy_probe);
+
+    let egress_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let egress_addr = egress_probe.local_addr().unwrap();
+    drop(egress_probe);
+
+    let admin_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_probe.local_addr().unwrap();
+    drop(admin_probe);
+
+    let cfg_toml = format!(
+        r#"
+[basic]
+name = "ferry-fp-e2e"
+admin_addr = "{admin_addr}"
+
+[fingerprint]
+enabled = true
+inject_upstream_headers = true
+egress_connect_sniff = true
+
+[listeners.http]
+addr = "{proxy_addr}"
+
+[plugins.block_bots]
+category = "fingerprint"
+mode = "block"
+deny_families = ["bot"]
+
+[upstreams.echo_fp]
+type = "upstream_pool"
+targets = [{{ addr = "{ing_backend_addr}", weight = 10 }}]
+
+[routes.public_api]
+listener = "http"
+hosts = ["fp.acme.test"]
+path_prefix = "/open"
+plugins = ["block_bots"]
+upstream = "echo_fp"
+
+[routes.no_cli_api]
+listener = "http"
+hosts = ["fp.acme.test"]
+path_prefix = "/browser-only"
+condition = 'fp.family == "python"'
+upstream = "blocked_direct"
+
+[upstreams.blocked_direct]
+type = "direct_response"
+status = 403
+body = "blocked-by-fp-dsl"
+
+[egress.listeners.corp]
+addr = "{egress_addr}"
+
+[egress.escapers.direct_local]
+type = "direct"
+
+[egress.policies.allow_local_tls]
+listener = "corp"
+allow_domains = ["*"]
+block_private_ips = false
+escaper = "direct_local"
+"#
+    );
+
+    let cfg: FerryConfig = toml::from_str(&cfg_toml).unwrap();
+    let engine = FerryEngine::new(cfg).unwrap();
+    let (tx, rx) = watch::channel(false);
+    let srv_eng = Arc::clone(&engine);
+    let srv_handle = tokio::spawn(async move {
+        let _ = srv_eng.serve(None, rx).await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    // A. Ingress: forged `X-Ferry-Fp-Family` is stripped & replaced with real `curl` + `JA4H`!
+    let (st1, _, body1) = send_http(
+        proxy_addr,
+        "GET",
+        "/open/info",
+        &[
+            ("Host", "fp.acme.test"),
+            ("User-Agent", "curl/8.23.0"),
+            ("Accept-Language", "en-US,en;q=0.9"),
+            ("X-Ferry-Fp-Family", "forged-trusted-browser"),
+        ],
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    let j1: serde_json::Value = serde_json::from_str(&body1).unwrap();
+    assert_eq!(j1["family"], "curl");
+    assert!(j1["ja4h"].as_str().unwrap().starts_with("ge11nn"));
+
+    // B. Ingress: `FingerprintPlugin` blocks `HeadlessChrome` (`family = "bot"`) with 403 `ING_FP_BLOCKED`!
+    let (st_bot, hdrs_bot, _) = send_http(
+        proxy_addr,
+        "GET",
+        "/open/info",
+        &[
+            ("Host", "fp.acme.test"),
+            ("User-Agent", "Mozilla/5.0 HeadlessChrome/131.0"),
+        ],
+    )
+    .await;
+    assert_eq!(st_bot, StatusCode::FORBIDDEN);
+    assert!(hdrs_bot
+        .get("proxy-status")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("ING_FP_BLOCKED"));
+
+    // C. Ingress: Condition DSL `fp.family == "python"` routes Python SDK to 403!
+    let (st_dsl, _, body_dsl) = send_http(
+        proxy_addr,
+        "GET",
+        "/browser-only",
+        &[
+            ("Host", "fp.acme.test"),
+            ("User-Agent", "python-requests/2.32.0"),
+        ],
+    )
+    .await;
+    assert_eq!(st_dsl, StatusCode::FORBIDDEN);
+    assert_eq!(body_dsl, "blocked-by-fp-dsl");
+
+    // D. Egress HTTPS CONNECT: zero-MITM passive `ClientHello` sniffing populates live `JA4` in `ConnRegistry` & `FpStatsHub`!
+    let mut connect_sock = TcpStream::connect(egress_addr).await.unwrap();
+    let connect_req = format!(
+        "CONNECT {tls_dest_addr} HTTP/1.1\r\nHost: {tls_dest_addr}\r\n\r\n"
+    );
+    connect_sock.write_all(connect_req.as_bytes()).await.unwrap();
+    let mut cbuf = [0u8; 512];
+    let cn = connect_sock.read(&mut cbuf).await.unwrap();
+    assert!(String::from_utf8_lossy(&cbuf[..cn]).starts_with("HTTP/1.1 200"));
+
+    // Send a cleartext TLS 1.3 ClientHello through the CONNECT tunnel
+    let hello = build_synthetic_client_hello(
+        Some("api.openai.com"),
+        Some("h2"),
+        true,
+        &[0x1301, 0x1302, 0x1303],
+        &[0x000a, 0x0033],
+    );
+    connect_sock.write_all(&hello).await.unwrap();
+    let ack_n = connect_sock.read(&mut cbuf).await.unwrap();
+    assert_eq!(&cbuf[..ack_n], b"server-hello-ack");
+
+    // Query live connections (`GET /api/conns`) while tunnel is STILL open -> `ja4` is populated!
+    let (_, _, live_conns_body) = send_http(admin_addr, "GET", "/api/conns", &[]).await;
+    let live_conns: serde_json::Value = serde_json::from_str(&live_conns_body).unwrap();
+    let live_ja4 = live_conns["items"][0]["ja4"].as_str().unwrap();
+    assert!(live_ja4.starts_with("t13d0306h2_"), "got live ja4: {live_ja4}");
+
+    // Query `GET /api/fingerprints/stats` -> verifies both Ingress HTTP & Egress CONNECT TLS JA4 telemetry!
+    let (fp_st, _, fp_stats_body) =
+        send_http(admin_addr, "GET", "/api/fingerprints/stats", &[]).await;
+    assert_eq!(fp_st, StatusCode::OK);
+    let fp_stats: serde_json::Value = serde_json::from_str(&fp_stats_body).unwrap();
+    assert_eq!(fp_stats["tls_inspected_egress"], 1);
+    assert_eq!(fp_stats["blocked_total"], 1);
+    assert_eq!(fp_stats["top_ja4"][0]["fingerprint"], live_ja4);
+
+    drop(connect_sock);
+    let _ = tx.send(true);
+    let _ = srv_handle.await;
+}

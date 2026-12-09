@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
-use ferry_core::{GeoInfo, TrafficDirection};
+use ferry_core::{FingerprintInfo, GeoInfo, TrafficDirection};
 use ferry_router::TraceStep;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -167,6 +167,8 @@ pub struct RequestTrace {
     pub client_ip: String,
     pub ip_source: String,
     pub geo: GeoInfo,
+    #[serde(default)]
+    pub fingerprint: FingerprintInfo,
     pub auth_user: Option<String>,
     pub auth_groups: Vec<String>,
     pub method: String,
@@ -579,6 +581,7 @@ mod tests {
                 client_ip: "10.0.1.5".into(),
                 ip_source: "direct".into(),
                 geo: GeoInfo::default(),
+                fingerprint: FingerprintInfo::default(),
                 auth_user: None,
                 auth_groups: vec![],
                 method: "CONNECT".into(),
@@ -657,6 +660,7 @@ mod tests {
                 client_ip: "127.0.0.1".into(),
                 ip_source: "direct".into(),
                 geo: GeoInfo::default(),
+                fingerprint: FingerprintInfo::default(),
                 auth_user: None,
                 auth_groups: vec![],
                 method: "POST".into(),

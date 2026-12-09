@@ -6,6 +6,7 @@ use ferry_config::{AuditConfig, FerryConfig, FileConfigStore};
 use ferry_conn::{ConnLimits, ConnManager, ConnManagerSpec, RelayConfig, SocketTuneConfig};
 use ferry_core::{AtomicPosture, MetricsStore, ProxyError};
 use ferry_egress::{CompiledEgressSnapshot, EgressServer};
+use ferry_fingerprint::FpStatsHub;
 use ferry_ingress::{CompiledIngressSnapshot, IngressServer};
 use ferry_mirror::MirrorStatsHub;
 use ferry_trace::FlightRecorder;
@@ -121,6 +122,7 @@ pub struct FerryEngine {
     mirror_hub: Arc<MirrorStatsHub>,
     conn_pool: Arc<HttpKeepAlivePool>,
     conn_mgr: Arc<ConnManager>,
+    fp_hub: Arc<FpStatsHub>,
 }
 
 impl FerryEngine {
@@ -134,6 +136,7 @@ impl FerryEngine {
         let mirror_hub = Arc::new(MirrorStatsHub::default());
         let conn_pool = Arc::new(HttpKeepAlivePool::default());
         let conn_mgr = Arc::new(ConnManager::new(build_conn_manager_spec(&cfg)));
+        let fp_hub = Arc::new(FpStatsHub::default());
         let rbac_compiled = Arc::new(AdminRbac::compile(&cfg.admin)?);
         let audit = build_audit_engine(&cfg.audit, Arc::clone(&posture));
         let audit_engine = Arc::new(ArcSwap::from(audit));
@@ -158,7 +161,7 @@ impl FerryEngine {
         let admin_rbac = ArcSwap::from(rbac_compiled);
         let l4_manager = ArcSwap::from(l4_compiled);
 
-        let ingress_server = IngressServer::with_conn_manager(
+        let ingress_server = IngressServer::with_fingerprint_hub(
             Arc::clone(&ingress_snapshot),
             Arc::clone(&audit_engine),
             Arc::clone(&metrics),
@@ -166,8 +169,9 @@ impl FerryEngine {
             Arc::clone(&mirror_hub),
             Arc::clone(&conn_pool),
             Arc::clone(&conn_mgr),
+            Arc::clone(&fp_hub),
         );
-        let egress_server = EgressServer::with_conn_manager(
+        let egress_server = EgressServer::with_fingerprint_hub(
             Arc::clone(&egress_snapshot),
             Arc::clone(&audit_engine),
             Arc::clone(&metrics),
@@ -175,6 +179,7 @@ impl FerryEngine {
             Arc::clone(&mirror_hub),
             Arc::clone(&conn_pool),
             Arc::clone(&conn_mgr),
+            Arc::clone(&fp_hub),
         );
 
         Ok(Arc::new(Self {
@@ -191,6 +196,7 @@ impl FerryEngine {
             mirror_hub,
             conn_pool,
             conn_mgr,
+            fp_hub,
         }))
     }
 
@@ -228,6 +234,10 @@ impl FerryEngine {
 
     pub fn conn_manager(&self) -> &Arc<ConnManager> {
         &self.conn_mgr
+    }
+
+    pub fn fp_hub(&self) -> &Arc<FpStatsHub> {
+        &self.fp_hub
     }
 
     pub fn admin_rbac(&self) -> Arc<AdminRbac> {
@@ -442,6 +452,7 @@ max_conns = 2
             client_ip: "203.0.113.77".parse().unwrap(),
             auth_user: None,
             target: "10.0.0.1:8080".into(),
+            ja4: None,
         });
         tracked.add_bytes_in(1024);
         let prom = cm.render_prometheus();

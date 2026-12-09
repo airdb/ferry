@@ -4,7 +4,9 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use bytes::Bytes;
 use ferry_audit::{AuditDecision, AuditEngine};
-use ferry_conn::{relay_bidirectional_managed, ConnManager, ConnProtocol, RegisterConnSpec};
+use ferry_conn::{
+    relay_bidirectional_managed_with_sniff, ConnManager, ConnProtocol, RegisterConnSpec,
+};
 use ferry_core::{
     ClientInfo, MetricsStore, PluginAction, ProxyError, RequestContext, SimpleResponse,
     TrafficDirection,
@@ -12,6 +14,7 @@ use ferry_core::{
 use ferry_escaper::{
     is_private_or_metadata_ip, resolve_and_verify_target_detailed, ConnectTraceMeta, EgressEscaper,
 };
+use ferry_fingerprint::{evaluate_client_fingerprint, parse_tls_client_hello, FpStatsHub};
 use ferry_mirror::MirrorStatsHub;
 use ferry_trace::{
     convert_trace_steps, format_proxy_status_scoped, format_server_timing, redact_header_map,
@@ -41,6 +44,7 @@ pub struct EgressServer {
     mirror_hub: Arc<MirrorStatsHub>,
     conn_pool: Arc<HttpKeepAlivePool>,
     conn_mgr: Arc<ConnManager>,
+    fp_hub: Arc<FpStatsHub>,
 }
 
 struct EgressTraceState {
@@ -132,6 +136,29 @@ impl EgressServer {
         conn_pool: Arc<HttpKeepAlivePool>,
         conn_mgr: Arc<ConnManager>,
     ) -> Arc<Self> {
+        Self::with_fingerprint_hub(
+            snapshot,
+            audit,
+            metrics,
+            recorder,
+            mirror_hub,
+            conn_pool,
+            conn_mgr,
+            Arc::new(FpStatsHub::default()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_fingerprint_hub(
+        snapshot: Arc<ArcSwap<CompiledEgressSnapshot>>,
+        audit: Arc<ArcSwap<AuditEngine>>,
+        metrics: Arc<MetricsStore>,
+        recorder: Arc<FlightRecorder>,
+        mirror_hub: Arc<MirrorStatsHub>,
+        conn_pool: Arc<HttpKeepAlivePool>,
+        conn_mgr: Arc<ConnManager>,
+        fp_hub: Arc<FpStatsHub>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             snapshot,
             audit,
@@ -140,6 +167,7 @@ impl EgressServer {
             mirror_hub,
             conn_pool,
             conn_mgr,
+            fp_hub,
         })
     }
 
@@ -211,7 +239,7 @@ impl EgressServer {
     async fn handle_request(
         self: Arc<Self>,
         listener_name: String,
-        client: ClientInfo,
+        mut client: ClientInfo,
         req: Request<Incoming>,
     ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
         let snap = self.snapshot.load_full();
@@ -262,7 +290,29 @@ impl EgressServer {
             req.uri().path().to_string()
         };
         let query = req.uri().query().map(ToOwned::to_owned);
+        let req_version = req.version();
         let headers = req.headers().clone();
+
+        if snap.fingerprint_cfg.enabled {
+            let known_map: std::collections::HashMap<String, String> = snap
+                .fingerprint_cfg
+                .known_ja4
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            client.fingerprint = evaluate_client_fingerprint(
+                None,
+                None,
+                method.as_str(),
+                req_version,
+                &target_authority,
+                false,
+                &headers,
+                &known_map,
+            );
+            self.fp_hub
+                .observe(TrafficDirection::Egress, &client.fingerprint);
+        }
 
         let mut ctx = RequestContext::new(
             &listener_name,
@@ -445,6 +495,9 @@ impl EgressServer {
                         .end_stage(stage_name, pt0, StageOutcome::Ok, None);
                 }
                 Ok(PluginAction::ShortCircuit(sresp)) => {
+                    if plugin.category() == "fingerprint" {
+                        self.fp_hub.inc_blocked();
+                    }
                     let sc = sresp.status.as_u16();
                     let rcode = classify_plugin_code("EGR", plugin.category(), sc);
                     tstate.timeline.end_stage(
@@ -727,6 +780,9 @@ impl EgressServer {
 
             let srv_c = Arc::clone(&self);
             let pol_c = Arc::clone(&policy);
+            let sniff_connect =
+                snap.fingerprint_cfg.enabled && snap.fingerprint_cfg.egress_connect_sniff;
+            let known_ja4_clone = snap.fingerprint_cfg.known_ja4.clone();
             ctx.response_status = Some(StatusCode::OK);
             tokio::spawn(async move {
                 let relay_t0 = tstate.timeline.begin();
@@ -743,17 +799,43 @@ impl EgressServer {
                             client_ip: ctx.client.real_ip,
                             auth_user: ctx.auth_user.clone(),
                             target: format_host_port(&tstate.dst_host, tstate.dst_port),
+                            ja4: None,
                         });
                         let rcfg = srv_c.conn_mgr.relay_config();
                         let hard_stop = srv_c.conn_mgr.drain().subscribe_hard_stop();
-                        let outcome = relay_bidirectional_managed(
+                        let mut sniffed_tls = None;
+                        let outcome = relay_bidirectional_managed_with_sniff(
                             &mut client_io,
                             &mut up_io,
                             &tracked,
                             &rcfg,
                             hard_stop,
+                            |chunk| {
+                                if sniff_connect {
+                                    if let Some(tfp) = parse_tls_client_hello(chunk) {
+                                        tracked.set_ja4(tfp.ja4.clone());
+                                        srv_c.fp_hub.observe_egress_connect_ja4(
+                                            &tfp.ja4,
+                                            tfp.sni.is_some(),
+                                        );
+                                        sniffed_tls = Some(tfp);
+                                    }
+                                }
+                            },
                         )
                         .await;
+                        if let Some(tfp) = sniffed_tls {
+                            if let Some(label) = known_ja4_clone.get(&tfp.ja4) {
+                                ctx.client.fingerprint.client_family = label.clone();
+                            }
+                            ctx.client.tls_sni = tfp.sni.clone();
+                            ctx.client.tls_alpn = tfp.alpn.clone();
+                            ctx.client.tls_version = Some(tfp.tls_version_label);
+                            ctx.client.fingerprint.ja4 = Some(tfp.ja4);
+                            ctx.client.fingerprint.ja3 = Some(tfp.ja3);
+                            ctx.client.fingerprint.tls_has_grease = tfp.has_grease;
+                            ctx.client.fingerprint.direct_ip_tls = tfp.sni.is_none();
+                        }
                         ctx.bytes_in = outcome.bytes_in;
                         ctx.bytes_out = outcome.bytes_out;
                         let close_reason = outcome.close_reason;
@@ -820,6 +902,9 @@ impl EgressServer {
                     }
                 }
                 Ok(PluginAction::ShortCircuit(sresp)) => {
+                    if plugin.category() == "fingerprint" {
+                        self.fp_hub.inc_blocked();
+                    }
                     let sc = sresp.status.as_u16();
                     let rcode = classify_plugin_code("EGR", plugin.category(), sc);
                     tstate.timeline.end_stage(
@@ -1233,6 +1318,7 @@ impl EgressServer {
             client_ip: ctx.client.real_ip.to_string(),
             ip_source: format!("{:?}", ctx.client.ip_source).to_ascii_lowercase(),
             geo: ctx.geo.clone(),
+            fingerprint: ctx.client.fingerprint.clone(),
             auth_user: ctx.auth_user.clone(),
             auth_groups: ctx.auth_groups.clone(),
             method: ctx.method.clone(),
@@ -1359,6 +1445,7 @@ fn classify_plugin_code(prefix: &str, category: &str, status: u16) -> &'static s
     match (prefix, category, status) {
         (_, "ip_acl", _) => "EGR_IP_ACL_DENY",
         (_, "dlp", _) => "EGR_DLP_BLOCK",
+        (_, "fingerprint", _) => "EGR_FP_BLOCKED",
         (_, "llm_quota", _) => "EGR_LLM_TPM_LIMITED",
         (_, "rate_limit", _) | (_, _, 429) => "EGR_RATE_LIMITED",
         (_, "waf", _) => "EGR_WAF_BLOCK",

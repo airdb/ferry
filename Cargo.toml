@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/ferry-core",
     "crates/ferry-conn",
+    "crates/ferry-fingerprint",
     "crates/ferry-expr",
     "crates/ferry-router",
     "crates/ferry-config",
@@ -66,6 +67,7 @@ zstd = "0.13"
 
 ferry-core = { path = "crates/ferry-core" }
 ferry-conn = { path = "crates/ferry-conn" }
+ferry-fingerprint = { path = "crates/ferry-fingerprint" }
 ferry-expr = { path = "crates/ferry-expr" }
 ferry-router = { path = "crates/ferry-router" }
 ferry-config = { path = "crates/ferry-config" }

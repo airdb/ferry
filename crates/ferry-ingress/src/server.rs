@@ -12,6 +12,10 @@ use ferry_core::{
     BufferingMode, ClientInfo, IpSource, MetricsStore, PluginAction, ProxyError, RequestContext,
     SimpleResponse, TrafficDirection,
 };
+use ferry_fingerprint::{
+    evaluate_client_fingerprint, peek_tls_client_hello, sanitize_and_inject_fp_headers, FpStatsHub,
+    PrefixedStream, TlsFingerprint,
+};
 use ferry_mirror::MirrorStatsHub;
 use ferry_trace::{
     convert_trace_steps, format_proxy_status_scoped, format_server_timing, redact_header_map,
@@ -46,6 +50,7 @@ pub struct IngressServer {
     mirror_hub: Arc<MirrorStatsHub>,
     conn_pool: Arc<HttpKeepAlivePool>,
     conn_mgr: Arc<ConnManager>,
+    fp_hub: Arc<FpStatsHub>,
     hc_handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -130,6 +135,29 @@ impl IngressServer {
         conn_pool: Arc<HttpKeepAlivePool>,
         conn_mgr: Arc<ConnManager>,
     ) -> Arc<Self> {
+        Self::with_fingerprint_hub(
+            snapshot,
+            audit,
+            metrics,
+            recorder,
+            mirror_hub,
+            conn_pool,
+            conn_mgr,
+            Arc::new(FpStatsHub::default()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_fingerprint_hub(
+        snapshot: Arc<ArcSwap<CompiledIngressSnapshot>>,
+        audit: Arc<ArcSwap<AuditEngine>>,
+        metrics: Arc<MetricsStore>,
+        recorder: Arc<FlightRecorder>,
+        mirror_hub: Arc<MirrorStatsHub>,
+        conn_pool: Arc<HttpKeepAlivePool>,
+        conn_mgr: Arc<ConnManager>,
+        fp_hub: Arc<FpStatsHub>,
+    ) -> Arc<Self> {
         let srv = Arc::new(Self {
             snapshot,
             audit,
@@ -138,6 +166,7 @@ impl IngressServer {
             mirror_hub,
             conn_pool,
             conn_mgr,
+            fp_hub,
             hc_handles: Mutex::new(Vec::new()),
         });
         srv.restart_health_checkers();
@@ -224,16 +253,32 @@ impl IngressServer {
 
                                 let builder = AutoServerBuilder::new(TokioExecutor::new());
                                 if use_tls {
-                                    let acceptor = srv_c.snapshot().tls_acceptors.get(&name).cloned();
+                                    let snap_cur = srv_c.snapshot();
+                                    let acceptor = snap_cur.tls_acceptors.get(&name).cloned();
                                     if let Some(acc) = acceptor {
-                                        let hs_timeout = Duration::from_secs(srv_c.snapshot().timeouts.tls_handshake_secs);
-                                        if let Ok(Ok(tls_stream)) = tokio::time::timeout(hs_timeout, acc.accept(stream)).await {
+                                        let hs_timeout = Duration::from_secs(snap_cur.timeouts.tls_handshake_secs);
+                                        let (prefixed, tls_fp_opt) = if snap_cur.config.fingerprint.enabled {
+                                            let (p, fp) = peek_tls_client_hello(stream, hs_timeout).await;
+                                            (p, fp.map(Arc::new))
+                                        } else {
+                                            (PrefixedStream::new(Bytes::new(), stream), None)
+                                        };
+                                        if let Ok(Ok(tls_stream)) = tokio::time::timeout(hs_timeout, acc.accept(prefixed)).await {
                                             let (_, conn) = tls_stream.get_ref();
                                             client.tls_sni = conn.server_name().map(ToOwned::to_owned);
                                             client.tls_alpn = conn.alpn_protocol().and_then(|a| std::str::from_utf8(a).ok()).map(ToOwned::to_owned);
+                                            if let Some(tfp) = &tls_fp_opt {
+                                                client.tls_version = Some(tfp.tls_version_label.clone());
+                                            }
                                             let io = TokioIo::new(tls_stream);
                                             let svc = service_fn(move |req| {
-                                                Arc::clone(&srv_c).handle_http_request(name.clone(), client.clone(), true, req)
+                                                Arc::clone(&srv_c).handle_http_request(
+                                                    name.clone(),
+                                                    client.clone(),
+                                                    true,
+                                                    tls_fp_opt.clone(),
+                                                    req,
+                                                )
                                             });
                                             let _ = builder.serve_connection_with_upgrades(io, svc).await;
                                         }
@@ -241,7 +286,13 @@ impl IngressServer {
                                 } else {
                                     let io = TokioIo::new(stream);
                                     let svc = service_fn(move |req| {
-                                        Arc::clone(&srv_c).handle_http_request(name.clone(), client.clone(), false, req)
+                                        Arc::clone(&srv_c).handle_http_request(
+                                            name.clone(),
+                                            client.clone(),
+                                            false,
+                                            None,
+                                            req,
+                                        )
                                     });
                                     let _ = builder.serve_connection_with_upgrades(io, svc).await;
                                 }
@@ -262,14 +313,16 @@ impl IngressServer {
         listener_name: String,
         mut client: ClientInfo,
         is_tls: bool,
+        tls_fp: Option<Arc<TlsFingerprint>>,
         req: Request<Incoming>,
     ) -> Result<Response<ProxyBody>, std::convert::Infallible> {
         let snap = self.snapshot();
         let node_id = snap.config.basic.name.clone();
         let id_t0 = Instant::now();
 
+        let req_version = req.version();
         let method = req.method().to_string();
-        let proto = match req.version() {
+        let proto = match req_version {
             Version::HTTP_10 => "HTTP/1.0",
             Version::HTTP_11 => "HTTP/1.1",
             Version::HTTP_2 => "HTTP/2",
@@ -286,7 +339,35 @@ impl IngressServer {
             .to_string();
         let path = req.uri().path().to_string();
         let query = req.uri().query().map(ToOwned::to_owned);
-        let headers = req.headers().clone();
+        let mut headers = req.headers().clone();
+
+        // Multi-layer passive TLS (`JA3`/`JA4`) + HTTP (`JA4H`) fingerprinting & spoofing detection (`ferry-fingerprint`)
+        if snap.config.fingerprint.enabled {
+            let known_map: std::collections::HashMap<String, String> = snap
+                .config
+                .fingerprint
+                .known_ja4
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            client.fingerprint = evaluate_client_fingerprint(
+                tls_fp.as_deref(),
+                client.tls_sni.as_deref(),
+                &method,
+                req_version,
+                &host,
+                is_tls,
+                &headers,
+                &known_map,
+            );
+            self.fp_hub
+                .observe(TrafficDirection::Ingress, &client.fingerprint);
+        }
+        sanitize_and_inject_fp_headers(
+            &mut headers,
+            &client.fingerprint,
+            snap.config.fingerprint.enabled && snap.config.fingerprint.inject_upstream_headers,
+        );
 
         // Stage 1: Tenant resolution + tenant-isolated Real IP extraction
         let tenant = snap.resolve_tenant(&host, &client.local_addr.ip().to_string());
@@ -529,6 +610,9 @@ impl IngressServer {
                     let is_honeypot = ctx.has_tag("honeypot:hit");
                     if is_honeypot {
                         self.metrics.inc_honeypot_hit();
+                    }
+                    if plugin.category() == "fingerprint" {
+                        self.fp_hub.inc_blocked();
                     }
                     let sc = sresp.status.as_u16();
                     let rcode = if is_honeypot {
@@ -1024,6 +1108,7 @@ impl IngressServer {
                                             client_ip: ctx.client.real_ip,
                                             auth_user: ctx.auth_user.clone(),
                                             target: ctx.upstream_addr.clone().unwrap_or_default(),
+                                            ja4: ctx.client.fingerprint.ja4.clone(),
                                         });
                                     let tp = tenant_permit.take();
                                     resp.map(|b| TrackedStreamBody::new(b, tracked, tp).boxed())
@@ -1362,6 +1447,7 @@ impl IngressServer {
             client_ip: ctx.client.real_ip.to_string(),
             ip_source: format!("{:?}", ctx.client.ip_source).to_ascii_lowercase(),
             geo: ctx.geo.clone(),
+            fingerprint: ctx.client.fingerprint.clone(),
             auth_user: ctx.auth_user.clone(),
             auth_groups: ctx.auth_groups.clone(),
             method: ctx.method.clone(),
@@ -1736,6 +1822,7 @@ impl IngressServer {
                         client_ip: ctx.client.real_ip,
                         auth_user: ctx.auth_user.clone(),
                         target: target_for_reg,
+                        ja4: ctx.client.fingerprint.ja4.clone(),
                     });
                     let rcfg = srv_c.conn_mgr.relay_config();
                     let hard_stop = srv_c.conn_mgr.drain().subscribe_hard_stop();
@@ -1779,6 +1866,15 @@ fn classify_ingress_plugin_code(category: &str, status: u16, verdict: &str) -> &
         "auth" => "ING_AUTH_FAILED",
         "rate_limit" => "ING_RATE_LIMITED",
         "dlp" => "ING_DLP_BLOCK",
+        "fingerprint" => {
+            if status == 421 || verdict.contains("DOMAIN_FRONTING") {
+                "ING_FP_DOMAIN_FRONTING"
+            } else if verdict.contains("UA_MISMATCH") {
+                "ING_FP_UA_MISMATCH"
+            } else {
+                "ING_FP_BLOCKED"
+            }
+        }
         "llm_quota" => {
             if verdict.contains("RPM") {
                 "ING_LLM_RPM_LIMITED"

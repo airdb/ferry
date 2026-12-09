@@ -206,6 +206,34 @@ impl WafEngine {
             }
         }
 
+        // Checkpoint 2b: Cross-layer TLS / HTTP fingerprint spoofing & domain fronting (`ferry-fingerprint`)
+        if ctx.client.fingerprint.domain_fronting {
+            total_score += 5;
+            hits.push(RuleHit {
+                rule_id: "920610".into(),
+                category: crate::rules::RuleCategory::Scanner,
+                score: 5,
+                checkpoint: "tls_sni_vs_host".into(),
+                message: "TLS SNI does not match HTTP Host header (domain fronting)".into(),
+            });
+        }
+        if ctx.client.fingerprint.ua_mismatch {
+            let fp_score = if matches!(posture, SecurityPosture::Wartime | SecurityPosture::Lockdown)
+            {
+                5
+            } else {
+                2
+            };
+            total_score += fp_score;
+            hits.push(RuleHit {
+                rule_id: "920620".into(),
+                category: crate::rules::RuleCategory::Scanner,
+                score: fp_score,
+                checkpoint: "fingerprint".into(),
+                message: "User-Agent claims browser while TLS/HTTP stack matches script/CLI".into(),
+            });
+        }
+
         // Checkpoint 3: Bounded request body
         if let Some(b) = body {
             if !b.is_empty() {

@@ -2,6 +2,7 @@ pub mod audit_log;
 pub mod auth;
 pub mod compress;
 pub mod dlp;
+pub mod fingerprint;
 pub mod headers;
 pub mod honeypot;
 pub mod ip_acl;
@@ -292,6 +293,25 @@ pub fn build_plugin_with_runtime(
             *min_bytes,
             *level,
             mime_types,
+        )?)),
+        PluginConfig::Fingerprint {
+            condition,
+            mode,
+            deny_ja4,
+            deny_ja3,
+            deny_families,
+            block_ua_mismatch,
+            block_domain_fronting,
+        } => Ok(Arc::new(fingerprint::FingerprintPlugin::new(
+            name,
+            condition.as_deref(),
+            mode,
+            deny_ja4,
+            deny_ja3,
+            deny_families,
+            *block_ua_mismatch,
+            *block_domain_fronting,
+            posture,
         )?)),
     }
 }

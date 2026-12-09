@@ -136,6 +136,26 @@ enum Commands {
         #[command(subcommand)]
         action: ConnCommands,
     },
+    /// Inspect multi-layer passive TLS (`JA3`/`JA4`) & HTTP (`JA4H`) fingerprint statistics and spoofing counters
+    Fp {
+        #[command(subcommand)]
+        action: FpCommands,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum FpCommands {
+    /// Show TLS/HTTP fingerprint inspection counts, client family distribution, spoofing anomalies & Top JA4 list
+    Stats {
+        #[arg(long, default_value = "127.0.0.1:9090")]
+        admin: String,
+        #[arg(long)]
+        admin_token: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -380,6 +400,9 @@ fn main() -> Result<()> {
         }
         Commands::Conn { action } => {
             run_conn_cli(action)?;
+        }
+        Commands::Fp { action } => {
+            run_fp_cli(action)?;
         }
     }
     Ok(())
@@ -830,6 +853,27 @@ fn render_multi_hop_waterfall(query_id: &str, spans: &[RequestTrace]) {
         if let Some(det) = &sp.reason_detail {
             println!("{indent}  Detail : {det}");
         }
+        if sp.fingerprint.ja4.is_some()
+            || sp.fingerprint.ja4h.is_some()
+            || !sp.fingerprint.anomalies.is_empty()
+        {
+            println!(
+                "{indent}  Fingerp: family={} ({}) ja4={} ja4h={} anomalies=[{}]",
+                if sp.fingerprint.client_family.is_empty() {
+                    "-"
+                } else {
+                    &sp.fingerprint.client_family
+                },
+                if sp.fingerprint.device_type.is_empty() {
+                    "-"
+                } else {
+                    &sp.fingerprint.device_type
+                },
+                sp.fingerprint.ja4.as_deref().unwrap_or("-"),
+                sp.fingerprint.ja4h.as_deref().unwrap_or("-"),
+                sp.fingerprint.anomalies.join(",")
+            );
+        }
 
         // Domain summary
         match &sp.domain_detail {
@@ -1049,13 +1093,13 @@ fn run_conn_cli(action: ConnCommands) -> Result<()> {
             let items: Vec<LiveConnSnapshot> =
                 serde_json::from_value(val["items"].clone()).unwrap_or_default();
             println!(
-                "{:<6} {:<15} {:<8} {:<12} {:<16} {:>7} {:>7} {:>10} {:>10}  {}",
-                "ID", "PROTOCOL", "DIR", "TENANT", "CLIENT_IP", "AGE(s)", "IDLE(s)", "BYTES_IN", "BYTES_OUT", "TARGET"
+                "{:<6} {:<15} {:<8} {:<12} {:<16} {:>7} {:>7} {:>10} {:>10}  {:<36}  {}",
+                "ID", "PROTOCOL", "DIR", "TENANT", "CLIENT_IP", "AGE(s)", "IDLE(s)", "BYTES_IN", "BYTES_OUT", "TLS_JA4", "TARGET"
             );
-            println!("{}", "-".repeat(120));
+            println!("{}", "-".repeat(150));
             for c in &items {
                 println!(
-                    "{:<6} {:<15} {:<8} {:<12} {:<16} {:>7} {:>7} {:>10} {:>10}  {}",
+                    "{:<6} {:<15} {:<8} {:<12} {:<16} {:>7} {:>7} {:>10} {:>10}  {:<36}  {}",
                     c.conn_id,
                     c.protocol,
                     c.direction,
@@ -1065,6 +1109,7 @@ fn run_conn_cli(action: ConnCommands) -> Result<()> {
                     c.idle_secs,
                     c.bytes_in,
                     c.bytes_out,
+                    c.ja4.as_deref().unwrap_or("-"),
                     c.target
                 );
             }
@@ -1125,6 +1170,77 @@ fn run_conn_cli(action: ConnCommands) -> Result<()> {
                 val["drain_state"].as_str().unwrap_or("draining"),
                 val["active_long_connections"].as_u64().unwrap_or(0)
             );
+        }
+    }
+    Ok(())
+}
+
+fn run_fp_cli(action: FpCommands) -> Result<()> {
+    let timeout = Duration::from_secs(3);
+    match action {
+        FpCommands::Stats {
+            admin,
+            admin_token,
+            top,
+            json,
+        } => {
+            let ep = normalize_admin_addr(&admin);
+            let tok = admin_token
+                .or_else(|| std::env::var("FERRY_ADMIN_TOKEN").ok())
+                .filter(|s| !s.trim().is_empty());
+            let path = format!("/api/fingerprints/stats?top={}", top.clamp(1, 200));
+            let (status, body) = http_get_json_body(&ep, &path, tok.as_deref(), timeout)?;
+            if status != 200 {
+                bail!("GET {path} returned HTTP {status}: {body}");
+            }
+            let val: serde_json::Value = serde_json::from_str(&body)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+                return Ok(());
+            }
+            println!(
+                "TLS Inspected       : ingress={}, egress_connect={}",
+                val["tls_inspected_ingress"].as_u64().unwrap_or(0),
+                val["tls_inspected_egress"].as_u64().unwrap_or(0),
+            );
+            println!(
+                "HTTP JA4H Inspected : {}",
+                val["http_inspected_total"].as_u64().unwrap_or(0)
+            );
+            println!(
+                "Spoof / Anomalies   : ua_tls_mismatch={}, sec_ch_mismatch={}, domain_fronting={}, direct_ip_tls={}",
+                val["anomalies_ua_tls_mismatch"].as_u64().unwrap_or(0),
+                val["anomalies_sec_ch_mismatch"].as_u64().unwrap_or(0),
+                val["anomalies_domain_fronting"].as_u64().unwrap_or(0),
+                val["anomalies_direct_ip_tls"].as_u64().unwrap_or(0),
+            );
+            println!(
+                "Blocked By Policy   : {}",
+                val["blocked_total"].as_u64().unwrap_or(0)
+            );
+            if let Some(fams) = val["by_family"].as_object() {
+                if !fams.is_empty() {
+                    let summary: Vec<String> = fams
+                        .iter()
+                        .map(|(k, v)| format!("{k}={}", v.as_u64().unwrap_or(0)))
+                        .collect();
+                    println!("Client Families     : {}", summary.join(", "));
+                }
+            }
+            if let Some(arr) = val["top_ja4"].as_array() {
+                if !arr.is_empty() {
+                    println!("\n{:<38} {:<18} {:>10}", "JA4 FINGERPRINT", "FAMILY", "HITS");
+                    println!("{}", "-".repeat(70));
+                    for row in arr {
+                        println!(
+                            "{:<38} {:<18} {:>10}",
+                            row["fingerprint"].as_str().unwrap_or("-"),
+                            row["family"].as_str().unwrap_or("-"),
+                            row["hits"].as_u64().unwrap_or(0),
+                        );
+                    }
+                }
+            }
         }
     }
     Ok(())

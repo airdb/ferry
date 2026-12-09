@@ -46,6 +46,18 @@ drain_healthcheck_503 = true      # `/ping` returns 503 during rolling drain
 kill_on_lockdown = false          # Set true to drop active tunnels on SecurityPosture=lockdown
 
 # ==============================================================================
+# MULTI-LAYER TRAFFIC & DEVICE FINGERPRINTING (`ferry-fingerprint`)
+# Passive TLS (`JA3` / `JA4`) + HTTP (`JA4H`) + Spoof / Domain Fronting Guard
+# ==============================================================================
+[fingerprint]
+enabled = true
+inject_upstream_headers = true    # Sanitize & inject verified `X-Ferry-Fp-JA4/JA4H/Family` headers
+egress_connect_sniff = true       # Zero-MITM cleartext `ClientHello` JA4 sniff on Egress CONNECT
+# [fingerprint.known_ja4]
+# "t13d1516h2_8daaf6152771_e5627efa2ab1" = "chrome-verified"
+# "t13d190900_9dc949149365_97f8aa674fd9" = "cobalt-strike-beacon"
+
+# ==============================================================================
 # GEOIP / MULTINATIONAL REGION MAPPING (by country / region)
 # ==============================================================================
 [geo]

@@ -471,6 +471,7 @@ dependencies = [
  "ferry-core",
  "ferry-escaper",
  "ferry-expr",
+ "ferry-fingerprint",
  "ferry-mirror",
  "ferry-plugin",
  "ferry-router",
@@ -508,6 +509,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferry-fingerprint"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "dashmap",
+ "ferry-core",
+ "http",
+ "serde",
+ "sha2",
+ "tokio",
+]
+
+[[package]]
 name = "ferry-fw"
 version = "0.1.0"
 dependencies = [
@@ -534,6 +548,7 @@ dependencies = [
  "ferry-conn",
  "ferry-core",
  "ferry-expr",
+ "ferry-fingerprint",
  "ferry-mirror",
  "ferry-plugin",
  "ferry-router",
@@ -618,6 +633,7 @@ dependencies = [
  "ferry-conn",
  "ferry-core",
  "ferry-egress",
+ "ferry-fingerprint",
  "ferry-ingress",
  "ferry-mirror",
  "ferry-trace",
@@ -683,6 +699,7 @@ dependencies = [
  "ferry-config",
  "ferry-conn",
  "ferry-core",
+ "ferry-fingerprint",
  "ferry-router",
  "ferry-upstream",
  "http",

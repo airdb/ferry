@@ -490,6 +490,19 @@ fn validate_plugin(name: &str, plugin: &PluginConfig) -> Result<(), ProxyError> 
             }
             condition
         }
+        PluginConfig::Fingerprint {
+            condition, mode, ..
+        } => {
+            if !matches!(
+                mode.trim().to_ascii_lowercase().as_str(),
+                "block" | "audit_only"
+            ) {
+                return Err(ProxyError::Config(format!(
+                    "plugin '{name}' invalid fingerprint mode '{mode}'; expected 'block' | 'audit_only'"
+                )));
+            }
+            condition
+        }
     };
 
     if let Some(cond) = cond_opt {

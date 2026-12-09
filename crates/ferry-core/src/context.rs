@@ -47,6 +47,30 @@ pub struct GeoInfo {
     pub asn: Option<u32>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FingerprintInfo {
+    /// Modern FoxIO TLS ClientHello fingerprint (sorted extensions, GREASE-stripped, e.g. `t13d1516h2_8daaf6152771_e5627efa2ab1`)
+    pub ja4: Option<String>,
+    /// Classic 32-char MD5 TLS ClientHello fingerprint
+    pub ja3: Option<String>,
+    /// HTTP client protocol & ordered header fingerprint (e.g. `ge11nn06enus_6795632f8239_000000000000`)
+    pub ja4h: Option<String>,
+    /// Inferred client stack family (`chrome` | `firefox` | `safari` | `edge` | `curl` | `python` | `go` | `rust` | `java` | `node` | `bot` | `unknown`)
+    pub client_family: String,
+    /// Inferred device form factor (`browser` | `mobile` | `cli` | `sdk` | `bot` | `unknown`)
+    pub device_type: String,
+    /// True if TLS ClientHello contained RFC 8701 GREASE values (strong browser TLS stack signal)
+    pub tls_has_grease: bool,
+    /// True if TLS ClientHello lacked SNI (direct IP TLS scan / probe)
+    pub direct_ip_tls: bool,
+    /// True if User-Agent / Sec-Ch-Ua claims a browser while TLS/HTTP stack belongs to a script/CLI tool
+    pub ua_mismatch: bool,
+    /// True if TLS SNI domain differs from HTTP `Host` header (Domain Fronting attempt)
+    pub domain_fronting: bool,
+    /// Specific anomaly flags (`ua_tls_mismatch`, `sec_ch_mismatch`, `domain_fronting`, `direct_ip_tls`)
+    pub anomalies: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ClientInfo {
     pub remote_addr: SocketAddr,
@@ -57,6 +81,7 @@ pub struct ClientInfo {
     pub tls_version: Option<String>,
     pub tls_alpn: Option<String>,
     pub client_cert_cn: Option<String>,
+    pub fingerprint: FingerprintInfo,
 }
 
 impl ClientInfo {
@@ -70,6 +95,7 @@ impl ClientInfo {
             tls_version: None,
             tls_alpn: None,
             client_cert_cn: None,
+            fingerprint: FingerprintInfo::default(),
         }
     }
 }

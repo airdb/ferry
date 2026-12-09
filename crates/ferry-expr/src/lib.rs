@@ -262,6 +262,13 @@ enum VarKind {
     DstHost,
     DstPort,
     TrafficDirection,
+    FpJa4,
+    FpJa3,
+    FpJa4h,
+    FpFamily,
+    FpDevice,
+    FpUaMismatch,
+    FpDomainFronting,
 }
 
 #[derive(Debug, Clone)]
@@ -365,6 +372,31 @@ impl ValueExpr {
                     .map(|p| Value::Int(p as i64))
                     .unwrap_or(Value::None),
                 VarKind::TrafficDirection => Value::Str(ctx.direction.as_str().to_string()),
+                VarKind::FpJa4 => Value::Str(
+                    ctx.client
+                        .fingerprint
+                        .ja4
+                        .clone()
+                        .unwrap_or_default(),
+                ),
+                VarKind::FpJa3 => Value::Str(
+                    ctx.client
+                        .fingerprint
+                        .ja3
+                        .clone()
+                        .unwrap_or_default(),
+                ),
+                VarKind::FpJa4h => Value::Str(
+                    ctx.client
+                        .fingerprint
+                        .ja4h
+                        .clone()
+                        .unwrap_or_default(),
+                ),
+                VarKind::FpFamily => Value::Str(ctx.client.fingerprint.client_family.clone()),
+                VarKind::FpDevice => Value::Str(ctx.client.fingerprint.device_type.clone()),
+                VarKind::FpUaMismatch => Value::Bool(ctx.client.fingerprint.ua_mismatch),
+                VarKind::FpDomainFronting => Value::Bool(ctx.client.fingerprint.domain_fronting),
             },
             ValueExpr::Header(name) => ctx
                 .header_str(name)
@@ -761,6 +793,13 @@ impl Parser {
                         "dst.host" => VarKind::DstHost,
                         "dst.port" => VarKind::DstPort,
                         "traffic.direction" => VarKind::TrafficDirection,
+                        "fp.ja4" => VarKind::FpJa4,
+                        "fp.ja3" => VarKind::FpJa3,
+                        "fp.ja4h" => VarKind::FpJa4h,
+                        "fp.family" => VarKind::FpFamily,
+                        "fp.device" => VarKind::FpDevice,
+                        "fp.ua_mismatch" => VarKind::FpUaMismatch,
+                        "fp.domain_fronting" => VarKind::FpDomainFronting,
                         other => {
                             return Err(ProxyError::Expression(format!(
                                 "unknown context variable '{other}'"
@@ -870,5 +909,21 @@ mod tests {
         assert!(Condition::compile("unknown.var == \"x\"").is_err());
         assert!(Condition::compile("cidr_match(req.client_ip, \"not-a-cidr\")").is_err());
         assert!(Condition::compile("regex_match(req.path, \"[unclosed\")").is_err());
+    }
+
+    #[test]
+    fn test_fingerprint_dsl_variables() {
+        let mut ctx = sample_ctx();
+        ctx.client.fingerprint.ja4 = Some("t13d1516h2_8daaf6152771_e5627efa2ab1".into());
+        ctx.client.fingerprint.client_family = "python".into();
+        ctx.client.fingerprint.device_type = "sdk".into();
+        ctx.client.fingerprint.ua_mismatch = true;
+        ctx.client.fingerprint.domain_fronting = false;
+
+        let cond = Condition::compile(
+            r#"fp.ua_mismatch == true && fp.family in ["python", "curl"] && !fp.domain_fronting && fp.ja4 contains "t13d1516h2_""#,
+        )
+        .unwrap();
+        assert!(cond.eval(&ctx));
     }
 }

@@ -1,5 +1,6 @@
 use dashmap::DashMap;
 use ferry_core::TrafficDirection;
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use std::ops::Deref;
@@ -105,6 +106,7 @@ pub struct LiveConnMeta {
     pub target: String,
     pub established_epoch_sec: u64,
     pub counters: LiveConnCounters,
+    pub ja4: RwLock<Option<String>>,
     kill_tx: watch::Sender<Option<KillReason>>,
 }
 
@@ -133,6 +135,8 @@ pub struct LiveConnSnapshot {
     pub idle_secs: u64,
     pub bytes_in: u64,
     pub bytes_out: u64,
+    #[serde(default)]
+    pub ja4: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -186,6 +190,7 @@ pub struct RegisterConnSpec {
     pub client_ip: IpAddr,
     pub auth_user: Option<String>,
     pub target: String,
+    pub ja4: Option<String>,
 }
 
 impl ConnRegistry {
@@ -226,6 +231,7 @@ impl ConnRegistry {
                 bytes_out: AtomicU64::new(0),
                 last_active_epoch_sec: AtomicU64::new(now),
             },
+            ja4: RwLock::new(spec.ja4),
             kill_tx,
         });
 
@@ -319,6 +325,7 @@ impl ConnRegistry {
                     idle_secs: now.saturating_sub(last_act),
                     bytes_in: m.counters.bytes_in.load(Ordering::Relaxed),
                     bytes_out: m.counters.bytes_out.load(Ordering::Relaxed),
+                    ja4: m.ja4.read().clone(),
                 })
             })
             .collect();
@@ -499,6 +506,10 @@ impl TrackedConn {
     pub fn bytes_out(&self) -> u64 {
         self.meta.counters.bytes_out.load(Ordering::Relaxed)
     }
+
+    pub fn set_ja4(&self, ja4: String) {
+        *self.meta.ja4.write() = Some(ja4);
+    }
 }
 
 impl Deref for TrackedConn {
@@ -540,6 +551,7 @@ mod tests {
             client_ip: "203.0.113.10".parse().unwrap(),
             auth_user: Some("alice".into()),
             target: "10.0.1.5:8080".into(),
+            ja4: None,
         });
         c1.add_bytes_in(512);
         c1.add_bytes_out(2048);
@@ -553,6 +565,7 @@ mod tests {
             client_ip: "10.20.1.9".parse().unwrap(),
             auth_user: None,
             target: "ifconfig.io:443".into(),
+            ja4: None,
         });
 
         assert_eq!(reg.len(), 2);

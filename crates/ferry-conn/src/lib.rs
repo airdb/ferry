@@ -23,7 +23,10 @@ pub use registry::{
     LiveConnCounters, LiveConnMeta, LiveConnSnapshot, ProtocolActiveStats, RegisterConnSpec,
     TrackedConn,
 };
-pub use relay::{relay_bidirectional_managed, RelayConfig, RelayOutcome, TrackedStreamBody};
+pub use relay::{
+    relay_bidirectional_managed, relay_bidirectional_managed_with_sniff, RelayConfig, RelayOutcome,
+    TrackedStreamBody,
+};
 pub use tuner::{SocketTuneConfig, SocketTuner};
 
 use parking_lot::RwLock;

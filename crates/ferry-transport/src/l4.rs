@@ -2,9 +2,11 @@ use dashmap::DashMap;
 use ferry_config::validate::parse_cidr_or_ip;
 use ferry_config::{FerryConfig, RetryConfig, UpstreamPoolConfig};
 use ferry_conn::{
-    relay_bidirectional_managed, ConnManager, ConnProtocol, RegisterConnSpec, TrackedConn,
+    relay_bidirectional_managed_with_sniff, ConnManager, ConnProtocol, RegisterConnSpec,
+    TrackedConn,
 };
 use ferry_core::{ClientInfo, ProxyError, RequestContext, TrafficDirection};
+use ferry_fingerprint::parse_tls_client_hello;
 use ferry_router::CidrMatcher;
 use ferry_upstream::{Upstream, UpstreamPool};
 use http::HeaderMap;
@@ -370,6 +372,7 @@ async fn run_tcp_stream(
                             client_ip: peer_addr.ip(),
                             auth_user: None,
                             target: target_addr,
+                            ja4: None,
                         });
                         let mut ok_to_relay = true;
                         if st_c.proxy_protocol_v1 {
@@ -379,12 +382,17 @@ async fn run_tcp_stream(
                             }
                         }
                         if ok_to_relay {
-                            let outcome = relay_bidirectional_managed(
+                            let outcome = relay_bidirectional_managed_with_sniff(
                                 &mut client_sock,
                                 &mut up_sock,
                                 &tracked,
                                 &cm_c.relay_config(),
                                 cm_c.drain().subscribe_hard_stop(),
+                                |chunk| {
+                                    if let Some(tfp) = parse_tls_client_hello(chunk) {
+                                        tracked.set_ja4(tfp.ja4);
+                                    }
+                                },
                             )
                             .await;
                             st_c.bytes_in.fetch_add(outcome.bytes_in, Ordering::Relaxed);
@@ -481,6 +489,7 @@ async fn run_udp_stream(
                     client_ip: client_addr.ip(),
                     auth_user: None,
                     target: target_addr_str,
+                    ja4: None,
                 });
                 tracked.add_bytes_in(n as u64);
                 let mut kill_rx = tracked.subscribe_kill();

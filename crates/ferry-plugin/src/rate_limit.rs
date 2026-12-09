@@ -91,6 +91,19 @@ impl RateLimitPlugin {
                     .auth_user
                     .clone()
                     .unwrap_or_else(|| "anonymous".to_string()),
+                "ja4" => ctx
+                    .client
+                    .fingerprint
+                    .ja4
+                    .clone()
+                    .unwrap_or_else(|| ctx.client.real_ip.to_string()),
+                "ja4h" => ctx
+                    .client
+                    .fingerprint
+                    .ja4h
+                    .clone()
+                    .unwrap_or_else(|| ctx.client.real_ip.to_string()),
+                "fp_family" => ctx.client.fingerprint.client_family.clone(),
                 "global" => "global".into(),
                 k if k.starts_with("header:") => {
                     let h = &k["header:".len()..];

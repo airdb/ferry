@@ -12,6 +12,9 @@ pub struct FerryConfig {
     /// Long-lived connection governance (`ferry-conn` · 50,000 single-node baseline)
     #[serde(default)]
     pub connections: ConnectionsConfig,
+    /// Multi-layer passive traffic & device fingerprinting (`ferry-fingerprint`: JA3 / JA4 / JA4H / Spoof Detection)
+    #[serde(default)]
+    pub fingerprint: FingerprintConfig,
     /// GeoIP / Country / Macro-region mapping for multinational routing (by country / region)
     #[serde(default)]
     pub geo: GeoConfig,
@@ -67,6 +70,33 @@ pub struct AdminAuthConfig {
 pub struct AdminUserConfig {
     pub password: String,
     pub role: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FingerprintConfig {
+    /// Enable passive TLS (`JA3` / `JA4`) & HTTP (`JA4H`) fingerprinting and cross-layer spoof detection
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Strip untrusted `X-Ferry-Fp-*` headers and inject gateway-verified `X-Ferry-Fp-*` upstream headers
+    #[serde(default = "default_true")]
+    pub inject_upstream_headers: bool,
+    /// Passively extract `JA3` / `JA4` from cleartext `ClientHello` at the start of Egress `HTTPS CONNECT` tunnels (zero MITM decryption)
+    #[serde(default = "default_true")]
+    pub egress_connect_sniff: bool,
+    /// Custom `JA4 -> client_family` dictionary overrides (e.g. verified internal SDKs or known C2 beacons)
+    #[serde(default)]
+    pub known_ja4: BTreeMap<String, String>,
+}
+
+impl Default for FingerprintConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            inject_upstream_headers: true,
+            egress_connect_sniff: true,
+            known_ja4: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -963,6 +993,24 @@ pub enum PluginConfig {
         level: Option<u32>,
         #[serde(default = "default_compress_mimes")]
         mime_types: Vec<String>,
+    },
+    /// Multi-Layer Traffic & Device Fingerprint Guard (`JA3` / `JA4` / `JA4H` / `ua_mismatch` / `domain_fronting`)
+    Fingerprint {
+        #[serde(default)]
+        condition: Option<String>,
+        /// `"block"` | `"audit_only"` (`audit_only` automatically escalates to `"block"` in `Wartime` / `Lockdown`)
+        #[serde(default = "default_waf_mode")]
+        mode: String,
+        #[serde(default)]
+        deny_ja4: Vec<String>,
+        #[serde(default)]
+        deny_ja3: Vec<String>,
+        #[serde(default)]
+        deny_families: Vec<String>,
+        #[serde(default)]
+        block_ua_mismatch: bool,
+        #[serde(default = "default_true")]
+        block_domain_fronting: bool,
     },
 }
 

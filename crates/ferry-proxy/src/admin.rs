@@ -275,8 +275,18 @@ pub async fn handle_admin_request(
                     "l4_streams": snap.config.streams.len(),
                     "conn_pool": pool_stats,
                     "conn_stats": engine.conn_manager().stats(),
+                    "fingerprint_stats": engine.fp_hub().snapshot(5),
                 }),
             )
+        }
+        (Method::GET, "/api/fingerprints/stats") => {
+            let qp = parse_query_params(&query_str);
+            let top = qp
+                .get("top")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(20);
+            let st = engine.fp_hub().snapshot(top);
+            json_response(StatusCode::OK, &st)
         }
         (Method::GET, "/api/conns") => {
             let qp = parse_query_params(&query_str);
@@ -470,6 +480,7 @@ pub async fn handle_admin_request(
             prom.push_str(&engine.mirror_hub().render_prometheus());
             prom.push_str(&engine.conn_pool().render_prometheus());
             prom.push_str(&engine.conn_manager().render_prometheus());
+            prom.push_str(&engine.fp_hub().render_prometheus());
             prom.push_str(&engine.recorder().render_prometheus());
             prom.push_str(&engine.l4_streams().render_prometheus());
             let posture = engine.posture().get();

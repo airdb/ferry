@@ -58,7 +58,7 @@ impl HalfPipe {
         cx: &mut Context<'_>,
         mut reader: Pin<&mut R>,
         mut writer: Pin<&mut W>,
-        on_read: impl Fn(u64),
+        mut on_chunk: impl FnMut(&[u8]),
     ) -> Poll<io::Result<()>>
     where
         R: AsyncRead + Unpin,
@@ -106,7 +106,7 @@ impl HalfPipe {
                         self.read_done = true;
                     } else {
                         self.cap = n;
-                        on_read(n as u64);
+                        on_chunk(&self.buf[..n]);
                     }
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -129,15 +129,43 @@ pub async fn relay_bidirectional_managed<A, B>(
     upstream_io: &mut B,
     tracked: &TrackedConn,
     cfg: &RelayConfig,
-    mut hard_stop_rx: watch::Receiver<bool>,
+    hard_stop_rx: watch::Receiver<bool>,
 ) -> RelayOutcome
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
+    relay_bidirectional_managed_with_sniff(
+        client_io,
+        upstream_io,
+        tracked,
+        cfg,
+        hard_stop_rx,
+        |_| {},
+    )
+    .await
+}
+
+/// Bidirectional stream relay with a zero-blocking `on_first_client_chunk` callback
+/// (used by Egress `HTTPS CONNECT` and L4 TCP to passively extract TLS `ClientHello` `JA3`/`JA4`
+/// without delaying server-first protocols or performing MITM decryption).
+pub async fn relay_bidirectional_managed_with_sniff<A, B, F>(
+    client_io: &mut A,
+    upstream_io: &mut B,
+    tracked: &TrackedConn,
+    cfg: &RelayConfig,
+    mut hard_stop_rx: watch::Receiver<bool>,
+    mut on_first_client_chunk: F,
+) -> RelayOutcome
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+    F: FnMut(&[u8]),
+{
     let mut c_to_u = HalfPipe::new(cfg.buffer_size_bytes);
     let mut u_to_c = HalfPipe::new(cfg.buffer_size_bytes);
     let mut kill_rx = tracked.subscribe_kill();
+    let mut first_client_seen = false;
 
     let pre_killed = *kill_rx.borrow();
     if let Some(reason) = pre_killed {
@@ -162,13 +190,19 @@ where
                 cx,
                 Pin::new(&mut *client_io),
                 Pin::new(&mut *upstream_io),
-                |n| tracked.add_bytes_in(n),
+                |chunk| {
+                    if !first_client_seen {
+                        first_client_seen = true;
+                        on_first_client_chunk(chunk);
+                    }
+                    tracked.add_bytes_in(chunk.len() as u64);
+                },
             );
             let b_done = u_to_c.poll_pump(
                 cx,
                 Pin::new(&mut *upstream_io),
                 Pin::new(&mut *client_io),
-                |n| tracked.add_bytes_out(n),
+                |chunk| tracked.add_bytes_out(chunk.len() as u64),
             );
             match (a_done, b_done) {
                 (Poll::Ready(Err(e)), _) | (_, Poll::Ready(Err(e))) => Poll::Ready(Err(e)),
@@ -296,6 +330,7 @@ mod tests {
             client_ip: "203.0.113.5".parse().unwrap(),
             auth_user: None,
             target: "10.0.0.2:8080".into(),
+            ja4: None,
         });
         let cid = tracked.conn_id;
 
@@ -395,6 +430,7 @@ mod tests {
             client_ip: "203.0.113.8".parse().unwrap(),
             auth_user: None,
             target: "10.0.0.9:8000".into(),
+            ja4: None,
         });
         let cid = tracked.conn_id;
 
