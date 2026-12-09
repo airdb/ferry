@@ -1,4 +1,4 @@
-use crate::recorder::StageSpan;
+use crate::recorder::{MatchStepRecord, StageSpan};
 use http::HeaderMap;
 use std::collections::BTreeMap;
 
@@ -32,7 +32,7 @@ pub fn rfc9209_error_token(reason_code: &str) -> &'static str {
         "ING_UPSTREAM_CONNECT_ERR" | "EGR_DIAL_CONNECT_ERR" => "connection_refused",
         "ING_UPSTREAM_TIMEOUT" | "EGR_DIAL_TIMEOUT" => "connection_timeout",
         "ING_PROXY_LOOP" | "EGR_PROXY_LOOP" => "proxy_loop_detected",
-        "EGR_BAD_TARGET" | "ING_BAD_REQUEST" => "http_request_error",
+        "EGR_BAD_TARGET" | "ING_BAD_REQUEST" | "ING_MALFORMED_PATH" => "http_request_error",
         "EGR_AUTH_407" => "proxy_authentication_required",
         "EGR_DNS_FAILED" => "dns_error",
         "EGR_SSRF_PRIVATE_IP" => "destination_ip_prohibited",
@@ -100,23 +100,23 @@ pub fn format_proxy_status_scoped(
     }
 
     let clean_node = sanitize_token(node_id);
-    if let Some(prev) = upstream_existing.filter(|s| !s.trim().is_empty()) {
-        if reason_code == "OK" || reason_code == "EGR_CHAIN_PARENT_REJECT" {
-            return format!("{prev}, {clean_node}; received-status={status}");
-        }
-        let err_tok = rfc9209_error_token(reason_code);
-        return format!("{prev}, {clean_node}; error={err_tok}; details=\"{reason_code}\"");
-    }
-
-    if reason_code == "OK" {
-        return format!("{clean_node}; received-status={status}");
-    }
-
-    let err_tok = rfc9209_error_token(reason_code);
     let nh_part = match next_hop.filter(|s| !s.trim().is_empty()) {
         Some(nh) => format!("; next-hop=\"{}\"", sanitize_quoted(nh)),
         None => String::new(),
     };
+    if let Some(prev) = upstream_existing.filter(|s| !s.trim().is_empty()) {
+        if reason_code == "OK" || reason_code == "EGR_CHAIN_PARENT_REJECT" {
+            return format!("{prev}, {clean_node}{nh_part}; received-status={status}");
+        }
+        let err_tok = rfc9209_error_token(reason_code);
+        return format!("{prev}, {clean_node}; error={err_tok}{nh_part}; details=\"{reason_code}\"");
+    }
+
+    if reason_code == "OK" {
+        return format!("{clean_node}{nh_part}; received-status={status}");
+    }
+
+    let err_tok = rfc9209_error_token(reason_code);
     let msg = match detail {
         Some(d) if !d.is_empty() => format!("{reason_code}: {}", sanitize_quoted(d)),
         _ => reason_code.to_string(),
@@ -124,12 +124,23 @@ pub fn format_proxy_status_scoped(
     format!("{clean_node}; error={err_tok}{nh_part}; details=\"{msg}\"")
 }
 
-/// Builds a W3C `Server-Timing` header value, prepending any downstream/parent hop timings for multi-hop waterfalls.
+/// Builds a compact W3C `Server-Timing` header value (Level `1`, without `;desc`), prepending any downstream/parent hop timings.
 pub fn format_server_timing(
     node_id: &str,
     stages: &[StageSpan],
     total_ms: f64,
     upstream_existing: Option<&str>,
+) -> String {
+    format_server_timing_with_desc(node_id, stages, total_ms, upstream_existing, false)
+}
+
+/// Builds a W3C `Server-Timing` header value, optionally appending `;desc="..."` annotations from `StageSpan.detail` (Level `>= 2`).
+pub fn format_server_timing_with_desc(
+    node_id: &str,
+    stages: &[StageSpan],
+    total_ms: f64,
+    upstream_existing: Option<&str>,
+    include_desc: bool,
 ) -> String {
     let clean_node = sanitize_token(node_id);
     let mut parts = Vec::with_capacity(stages.len() + 2);
@@ -138,10 +149,57 @@ pub fn format_server_timing(
     }
     for st in stages {
         let stage_tok = sanitize_token(&st.name);
+        if include_desc {
+            if let Some(d) = st.detail.as_deref().filter(|s| !s.trim().is_empty()) {
+                parts.push(format!(
+                    "{clean_node}.{stage_tok};dur={:.2};desc=\"{}\"",
+                    st.duration_ms,
+                    sanitize_quoted(d)
+                ));
+                continue;
+            }
+        }
         parts.push(format!("{clean_node}.{stage_tok};dur={:.2}", st.duration_ms));
     }
     parts.push(format!("{clean_node}.total;dur={:.2}", total_ms));
     parts.join(", ")
+}
+
+/// Formats rule-by-rule routing/policy evaluation trace (+ optional Egress DNS resolved IPs) into a compact single-line `x-ferry-diag-match` header (Level `3`).
+pub fn format_match_steps_compact(
+    steps: &[MatchStepRecord],
+    dns_ips: Option<&[String]>,
+) -> String {
+    const MAX_INLINE_STEPS: usize = 8;
+    let mut chain = if steps.is_empty() {
+        "none".to_string()
+    } else {
+        let mut items = Vec::with_capacity(steps.len().min(MAX_INLINE_STEPS + 1));
+        for s in steps.iter().take(MAX_INLINE_STEPS) {
+            if s.outcome == "matched" || s.reason.is_empty() {
+                items.push(format!("{}:{}", s.rule, s.outcome));
+            } else {
+                items.push(format!("{}:{}({})", s.rule, s.outcome, s.reason));
+            }
+        }
+        if steps.len() > MAX_INLINE_STEPS {
+            items.push(format!("...+{}more", steps.len() - MAX_INLINE_STEPS));
+        }
+        items.join(" -> ")
+    };
+    if let Some(ips) = dns_ips.filter(|v| !v.is_empty()) {
+        chain.push_str(&format!(" | dns=[{}]", ips.join(",")));
+    }
+    sanitize_header_val(&chain)
+}
+
+/// Sanitizes an arbitrary diagnostic string so it is safe for an HTTP `HeaderValue` (printable ASCII, bounded length).
+pub fn sanitize_header_val(s: &str) -> String {
+    s.chars()
+        .filter(|c| *c >= ' ' && *c != '\x7f')
+        .map(|c| if c.is_ascii() { c } else { '_' })
+        .take(512)
+        .collect()
 }
 
 pub fn redact_header_map(headers: &HeaderMap) -> BTreeMap<String, String> {
@@ -269,6 +327,61 @@ mod tests {
         assert_eq!(
             verbose_ps,
             "ferry-docker-edge; error=connection_timeout; next-hop=\"10.20.1.8:8080\"; details=\"ING_UPSTREAM_TIMEOUT: attempt 2/2 after 3001ms\""
+        );
+
+        // Verbose X-Ray Mode on 200 OK also includes next-hop when available!
+        let ok_ps = format_proxy_status_scoped(
+            ProxyStatusMode::Verbose,
+            "ferry-docker-edge",
+            "req-01",
+            "OK",
+            200,
+            Some("direct:health_ok"),
+            None,
+            None,
+        );
+        assert_eq!(
+            ok_ps,
+            "ferry-docker-edge; next-hop=\"direct:health_ok\"; received-status=200"
+        );
+
+        // Level 2+ Server-Timing includes ;desc="..." while Level 1 omits it
+        let st_with_detail = vec![StageSpan {
+            name: "route_match".into(),
+            start_offset_ms: 0.01,
+            duration_ms: 0.02,
+            outcome: StageOutcome::Ok,
+            detail: Some("health -> health_ok".into()),
+        }];
+        let st_lvl1 =
+            format_server_timing_with_desc("ferry-edge", &st_with_detail, 0.05, None, false);
+        assert!(!st_lvl1.contains(";desc="));
+        let st_lvl2 =
+            format_server_timing_with_desc("ferry-edge", &st_with_detail, 0.05, None, true);
+        assert_eq!(
+            st_lvl2,
+            "ferry-edge.route_match;dur=0.02;desc=\"health -> health_ok\", ferry-edge.total;dur=0.05"
+        );
+
+        // Level 3 compact match chain + DNS IPs
+        let steps = vec![
+            MatchStepRecord {
+                rule: "canary".into(),
+                priority: 100,
+                outcome: "skipped".into(),
+                reason: "condition_false".into(),
+            },
+            MatchStepRecord {
+                rule: "health".into(),
+                priority: 50,
+                outcome: "matched".into(),
+                reason: "path_exact=/ping".into(),
+            },
+        ];
+        let dns = vec!["1.1.1.1".to_string()];
+        assert_eq!(
+            format_match_steps_compact(&steps, Some(&dns)),
+            "canary:skipped(condition_false) -> health:matched | dns=[1.1.1.1]"
         );
     }
 }

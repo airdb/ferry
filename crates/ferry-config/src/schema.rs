@@ -564,6 +564,30 @@ pub struct ListenerConfig {
     pub proxy_protocol: bool,
     #[serde(default)]
     pub max_conns: Option<u64>,
+    /// Collapse consecutive `'/'` in URI paths (e.g. `///ping` -> `/ping`; Nginx `merge_slashes on` parity)
+    #[serde(default = "default_true")]
+    pub merge_slashes: bool,
+    /// Optional explicit consecutive-slash policy overriding `merge_slashes`:
+    /// `"merge"` (default) | `"redirect"` (`308`) | `"reject"` (`400`) | `"preserve"`
+    #[serde(default)]
+    pub slash_mode: Option<String>,
+}
+
+impl ListenerConfig {
+    pub fn effective_slash_mode(&self) -> &'static str {
+        if let Some(raw) = &self.slash_mode {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "redirect" => "redirect",
+                "reject" => "reject",
+                "preserve" => "preserve",
+                _ => "merge",
+            }
+        } else if self.merge_slashes {
+            "merge"
+        } else {
+            "preserve"
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

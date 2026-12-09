@@ -2,7 +2,7 @@ use crate::engine::FerryEngine;
 use crate::rbac::AuthVerdict;
 use bytes::Bytes;
 use ferry_conn::{KillFilter, KillReason};
-use ferry_core::SecurityPosture;
+use ferry_core::{merge_consecutive_slashes, SecurityPosture};
 use ferry_egress::{EgressEscaper, EgressSimulateRequest};
 use ferry_ingress::{SimulateRequest, Upstream};
 use ferry_trace::{RequestTrace, TapFilter};
@@ -141,7 +141,7 @@ pub async fn handle_admin_request(
     engine: Arc<FerryEngine>,
     req: Request<Incoming>,
 ) -> Response<BoxBody> {
-    let path = req.uri().path().to_string();
+    let path = merge_consecutive_slashes(req.uri().path()).0.into_owned();
     let query_str = req.uri().query().unwrap_or("").to_string();
     let method = req.method().clone();
 
@@ -233,10 +233,10 @@ pub async fn handle_admin_request(
             let (status, body_txt) = if engine.conn_manager().drain().should_fail_healthcheck() {
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
-                    Bytes::from_static(b"draining"),
+                    Bytes::from_static(b"draining\n"),
                 )
             } else {
-                (StatusCode::OK, Bytes::from_static(b"pong"))
+                (StatusCode::OK, Bytes::from_static(b"pong\n"))
             };
             let mut resp = Response::new(full_box(body_txt));
             *resp.status_mut() = status;

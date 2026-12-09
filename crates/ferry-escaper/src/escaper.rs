@@ -15,6 +15,7 @@ pub struct ConnectTraceMeta {
     pub hop: u32,
     pub via: String,
     pub xray: bool,
+    pub xray_header: Option<String>,
 }
 
 pub struct EscaperDialOutcome {
@@ -216,7 +217,13 @@ impl EgressEscaper {
                         req.push_str(&format!("traceparent: {}\r\n", meta.traceparent));
                         req.push_str(&format!("X-Ferry-Hop: {}\r\n", meta.hop));
                         req.push_str(&format!("X-Ferry-Via: {}\r\n", meta.via));
-                        if meta.xray {
+                        if let Some(xh) = &meta.xray_header {
+                            let clean: String =
+                                xh.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+                            if !clean.is_empty() {
+                                req.push_str(&format!("X-Ferry-Trace: {clean}\r\n"));
+                            }
+                        } else if meta.xray {
                             req.push_str("X-Ferry-Trace: 1\r\n");
                         }
                     }

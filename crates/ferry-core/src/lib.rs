@@ -4,8 +4,8 @@ pub mod metrics;
 pub mod posture;
 
 pub use context::{
-    BufferingMode, ClientInfo, FingerprintInfo, GeoInfo, IpSource, PluginAction, RequestContext,
-    SimpleResponse, TrafficDirection,
+    merge_consecutive_slashes, BufferingMode, ClientInfo, FingerprintInfo, GeoInfo, IpSource,
+    PluginAction, RequestContext, SimpleResponse, TrafficDirection,
 };
 pub use error::ProxyError;
 pub use metrics::{MetricsSnapshot, MetricsStore, RecentEvent};

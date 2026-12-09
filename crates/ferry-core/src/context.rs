@@ -6,6 +6,32 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 use uuid::Uuid;
 
+/// Collapse consecutive `'/'` characters in an HTTP URI path into a single `'/'`
+/// (e.g. `"///ping"` -> `"/ping"`, `"/v1//orders///123"` -> `"/v1/orders/123"`).
+/// Fast-path: returns `(Cow::Borrowed(path), false)` with zero heap allocation when no `"//"` is present.
+pub fn merge_consecutive_slashes(path: &str) -> (std::borrow::Cow<'_, str>, bool) {
+    if !path.contains("//") {
+        return (std::borrow::Cow::Borrowed(path), false);
+    }
+    let mut out = String::with_capacity(path.len());
+    let mut prev_slash = false;
+    for ch in path.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+                prev_slash = true;
+            }
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    (std::borrow::Cow::Owned(out), true)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IpSource {
@@ -330,5 +356,35 @@ impl RequestContext {
             .replace("$auth_user", self.auth_user.as_deref().unwrap_or("-"))
             .replace("$geo_country", self.geo.country.as_deref().unwrap_or("-"))
             .replace("$geo_region", self.geo.region.as_deref().unwrap_or("-"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::borrow::Cow;
+
+    #[test]
+    fn test_merge_consecutive_slashes_fast_path_and_collapse() {
+        let (clean, merged) = merge_consecutive_slashes("/ping");
+        assert!(!merged);
+        assert!(matches!(clean, Cow::Borrowed("/ping")));
+
+        let (m1, merged1) = merge_consecutive_slashes("///ping");
+        assert!(merged1);
+        assert_eq!(m1, "/ping");
+
+        let (m2, merged2) = merge_consecutive_slashes("/v1//orders///123/");
+        assert!(merged2);
+        assert_eq!(m2, "/v1/orders/123/");
+
+        let (m3, merged3) = merge_consecutive_slashes("////");
+        assert!(merged3);
+        assert_eq!(m3, "/");
+
+        // Never produces protocol-relative "//evil.com" open-redirect targets
+        let (m4, _) = merge_consecutive_slashes("///evil.com/path");
+        assert_eq!(m4, "/evil.com/path");
+        assert!(!m4.starts_with("//"));
     }
 }

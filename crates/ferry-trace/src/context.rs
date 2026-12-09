@@ -25,8 +25,14 @@ pub struct TraceContext {
     pub hop: u32,
     /// Ordered list of upstream Ferry `node_id`s already traversed (`X-Ferry-Via`)
     pub via: Vec<String>,
-    /// On-demand X-Ray mode triggered by a verified `X-Ferry-Trace` header
+    /// On-demand X-Ray mode triggered by a verified `X-Ferry-Trace` header (`xray_level >= 1`)
     pub xray: bool,
+    /// Progressive X-Ray verbosity tier (`0` = off/safe, `1` = timing & next-hop, `2` = +desc & diag, `3` = +client fp & match tree)
+    #[serde(default)]
+    pub xray_level: u8,
+    /// Verified raw `X-Ferry-Trace` header value (retained so multi-hop forwarding can propagate signed tokens verbatim)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xray_raw_token: Option<String>,
 }
 
 impl TraceContext {
@@ -66,13 +72,17 @@ impl TraceContext {
             })
             .unwrap_or_default();
 
-        let xray = match (
-            headers.get("x-ferry-trace").and_then(|v| v.to_str().ok()),
-            verifier,
-        ) {
-            (Some(raw), Some(v)) => v.verify(raw, client_ip),
-            (Some(raw), None) => is_truthy_xray(raw),
-            (None, _) => false,
+        let raw_hdr = headers.get("x-ferry-trace").and_then(|v| v.to_str().ok());
+        let xray_level = match (raw_hdr, verifier) {
+            (Some(raw), Some(v)) => v.verify_level(raw, client_ip),
+            (Some(raw), None) => parse_plain_xray_level(raw),
+            (None, _) => 0,
+        };
+        let xray = xray_level >= 1;
+        let xray_raw_token = if xray {
+            raw_hdr.map(|s| s.trim().to_string())
+        } else {
+            None
         };
 
         Self {
@@ -83,7 +93,22 @@ impl TraceContext {
             hop: prev_hop.saturating_add(1),
             via,
             xray,
+            xray_level,
+            xray_raw_token,
         }
+    }
+
+    /// Header value to propagate to downstream Ferry hops when X-Ray is verified (`None` when `xray_level == 0`).
+    pub fn downstream_xray_header(&self) -> Option<String> {
+        if self.xray_level == 0 {
+            return None;
+        }
+        if let Some(raw) = &self.xray_raw_token {
+            if raw.contains("sig=") {
+                return Some(raw.clone());
+            }
+        }
+        Some(self.xray_level.to_string())
     }
 
     /// Detect forwarding loops across multi-tier Ingress or multi-tier Egress `ProxyChain`.
@@ -171,67 +196,123 @@ impl XRayVerifier {
     }
 
     pub fn verify(&self, header_val: &str, client_ip: Option<IpAddr>) -> bool {
+        self.verify_level(header_val, client_ip) >= 1
+    }
+
+    /// Verify `X-Ferry-Trace` and return the authorized verbosity level (`0` if unauthorized or disabled, `1..=3` if verified).
+    pub fn verify_level(&self, header_val: &str, client_ip: Option<IpAddr>) -> u8 {
         let trimmed = header_val.trim();
         if trimmed.is_empty() {
-            return false;
+            return 0;
         }
-        // 1. Check signed HMAC token: `ts=<unix>;sig=<hex>`
+        // 1. Check signed HMAC token: `ts=<unix>;sig=<hex>` (lvl=1) or `lvl=<1..=3>;ts=<unix>;sig=<hex>`
         if let Some(secret) = &self.hmac_secret {
-            if verify_hmac_xray(trimmed, secret, self.max_clock_skew_secs) {
-                return true;
+            let lvl = verify_hmac_xray_level(trimmed, secret, self.max_clock_skew_secs);
+            if lvl > 0 {
+                return lvl;
             }
         }
-        // 2. Check trusted CIDR shortcut (`X-Ferry-Trace: 1`)
+        // 2. Check trusted CIDR shortcut (`X-Ferry-Trace: 1 | 2 | 3`)
         if let Some(ip) = client_ip {
-            if self.trusted_cidrs.contains(ip) && is_truthy_xray(trimmed) {
-                return true;
+            if self.trusted_cidrs.contains(ip) {
+                return parse_plain_xray_level(trimmed);
             }
         }
-        false
+        0
     }
 }
 
-/// Generates an HMAC-SHA256 signed `X-Ferry-Trace` header value: `ts=<unix>;sig=<hex>`.
+/// Generates an HMAC-SHA256 signed Level-1 `X-Ferry-Trace` header value: `ts=<unix>;sig=<hex>`.
 pub fn sign_xray_token(secret: &[u8], unix_ts: u64) -> String {
-    let ts_str = unix_ts.to_string();
-    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key size");
-    mac.update(ts_str.as_bytes());
-    let sig_hex = to_hex(&mac.finalize().into_bytes());
-    format!("ts={ts_str};sig={sig_hex}")
+    sign_xray_token_with_level(secret, unix_ts, 1)
 }
 
-fn verify_hmac_xray(raw: &str, secret: &[u8], max_skew_secs: u64) -> bool {
+/// Generates a tamper-proof HMAC-SHA256 signed `X-Ferry-Trace` header value for verbosity `level` (`1..=3`):
+/// - Level `1`: `ts=<unix>;sig=<hex>` (backwards-compatible)
+/// - Level `2` / `3`: `lvl=<2|3>;ts=<unix>;sig=<hex>` (level bound inside HMAC payload)
+pub fn sign_xray_token_with_level(secret: &[u8], unix_ts: u64, level: u8) -> String {
+    let lvl = level.clamp(1, 3);
+    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key size");
+    if lvl == 1 {
+        let ts_str = unix_ts.to_string();
+        mac.update(ts_str.as_bytes());
+        let sig_hex = to_hex(&mac.finalize().into_bytes());
+        format!("ts={ts_str};sig={sig_hex}")
+    } else {
+        let payload = format!("lvl={lvl};ts={unix_ts}");
+        mac.update(payload.as_bytes());
+        let sig_hex = to_hex(&mac.finalize().into_bytes());
+        format!("{payload};sig={sig_hex}")
+    }
+}
+
+fn verify_hmac_xray_level(raw: &str, secret: &[u8], max_skew_secs: u64) -> u8 {
+    let mut lvl_opt: Option<u8> = None;
     let mut ts_opt: Option<u64> = None;
     let mut sig_opt: Option<&str> = None;
     for part in raw.split(';') {
         let p = part.trim();
-        if let Some(ts) = p.strip_prefix("ts=") {
+        if let Some(lvl_str) = p.strip_prefix("lvl=") {
+            let Ok(parsed) = lvl_str.parse::<u8>() else {
+                return 0;
+            };
+            if parsed == 0 {
+                return 0;
+            }
+            lvl_opt = Some(parsed);
+        } else if let Some(ts) = p.strip_prefix("ts=") {
             ts_opt = ts.parse::<u64>().ok();
         } else if let Some(sig) = p.strip_prefix("sig=") {
             sig_opt = Some(sig);
         }
     }
     let (Some(ts), Some(sig_hex)) = (ts_opt, sig_opt) else {
-        return false;
+        return 0;
     };
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
     if now.abs_diff(ts) > max_skew_secs {
-        return false;
+        return 0;
     }
     let Some(sig_bytes) = decode_hex(sig_hex) else {
-        return false;
+        return 0;
     };
     let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key size");
-    mac.update(ts.to_string().as_bytes());
-    mac.verify_slice(&sig_bytes).is_ok()
+    if let Some(raw_lvl) = lvl_opt {
+        let payload = format!("lvl={raw_lvl};ts={ts}");
+        mac.update(payload.as_bytes());
+        if mac.verify_slice(&sig_bytes).is_ok() {
+            raw_lvl.min(3)
+        } else {
+            0
+        }
+    } else {
+        mac.update(ts.to_string().as_bytes());
+        if mac.verify_slice(&sig_bytes).is_ok() {
+            1
+        } else {
+            0
+        }
+    }
 }
 
-fn is_truthy_xray(s: &str) -> bool {
+/// Parses a plain `X-Ferry-Trace` header value into a verbosity tier `0..=3`.
+pub fn parse_plain_xray_level(s: &str) -> u8 {
     let t = s.trim();
-    !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+    if t.is_empty()
+        || t == "0"
+        || t.eq_ignore_ascii_case("false")
+        || t.eq_ignore_ascii_case("off")
+        || t.eq_ignore_ascii_case("no")
+    {
+        return 0;
+    }
+    if let Ok(n) = t.parse::<u32>() {
+        return if n == 0 { 0 } else { (n.min(3)) as u8 };
+    }
+    1
 }
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -354,5 +435,42 @@ mod tests {
         // Expired HMAC token (outside 300s skew) -> REJECTED!
         let stale_token = sign_xray_token(&secret, now.saturating_sub(1000));
         assert!(!verifier.verify(&stale_token, Some(pub_ip)));
+    }
+
+    #[test]
+    fn test_progressive_xray_levels_and_hmac_tamper_resistance() {
+        let secret = b"top-secret-trace-key".to_vec();
+        let verifier = XRayVerifier::new(Some(secret.clone()), 300, &["10.0.0.0/8".into()]);
+        let lan_ip: IpAddr = "10.1.2.3".parse().unwrap();
+        let pub_ip: IpAddr = "203.0.113.50".parse().unwrap();
+
+        // Trusted LAN plain levels 0..=3 (and >=3 clamped to 3)
+        assert_eq!(verifier.verify_level("0", Some(lan_ip)), 0);
+        assert_eq!(verifier.verify_level("false", Some(lan_ip)), 0);
+        assert_eq!(verifier.verify_level("1", Some(lan_ip)), 1);
+        assert_eq!(verifier.verify_level("true", Some(lan_ip)), 1);
+        assert_eq!(verifier.verify_level("2", Some(lan_ip)), 2);
+        assert_eq!(verifier.verify_level("3", Some(lan_ip)), 3);
+        assert_eq!(verifier.verify_level("9", Some(lan_ip)), 3);
+
+        // Untrusted public IP cannot use plain levels 1..3
+        assert_eq!(verifier.verify_level("2", Some(pub_ip)), 0);
+        assert_eq!(verifier.verify_level("3", Some(pub_ip)), 0);
+
+        // Signed HMAC tokens preserve exact level 1, 2, 3 across public Internet
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let tok1 = sign_xray_token_with_level(&secret, now, 1);
+        let tok2 = sign_xray_token_with_level(&secret, now, 2);
+        let tok3 = sign_xray_token_with_level(&secret, now, 3);
+        assert_eq!(verifier.verify_level(&tok1, Some(pub_ip)), 1);
+        assert_eq!(verifier.verify_level(&tok2, Some(pub_ip)), 2);
+        assert_eq!(verifier.verify_level(&tok3, Some(pub_ip)), 3);
+
+        // Tampering `lvl=2` -> `lvl=3` invalidates HMAC signature and returns 0!
+        let tampered = tok2.replacen("lvl=2;", "lvl=3;", 1);
+        assert_eq!(verifier.verify_level(&tampered, Some(pub_ip)), 0);
     }
 }

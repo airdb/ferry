@@ -57,6 +57,9 @@ impl HttpPlugin for HeadersPlugin {
         }
         for (k, v) in &self.request_set {
             let expanded = ctx.interpolate(v);
+            if v.contains('$') && expanded.is_empty() {
+                continue;
+            }
             if let (Ok(hn), Ok(hv)) = (HeaderName::from_str(k), HeaderValue::from_str(&expanded)) {
                 ctx.request_headers.insert(hn, hv);
             }
@@ -72,6 +75,9 @@ impl HttpPlugin for HeadersPlugin {
         }
         for (k, v) in &self.response_set {
             let expanded = ctx.interpolate(v);
+            if v.contains('$') && expanded.is_empty() {
+                continue;
+            }
             if let (Ok(hn), Ok(hv)) = (HeaderName::from_str(k), HeaderValue::from_str(&expanded)) {
                 ctx.response_headers.insert(hn, hv);
             }

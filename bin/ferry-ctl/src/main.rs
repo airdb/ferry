@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use ferry_config::{resolve_secret, FileConfigStore};
 use ferry_conn::{KillFilter, LiveConnSnapshot};
 use ferry_proxy::{CompiledSnapshot, SimulateRequest};
-use ferry_trace::{sign_xray_token, DomainTraceDetail, RequestTrace};
+use ferry_trace::{sign_xray_token_with_level, DomainTraceDetail, RequestTrace};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -99,11 +99,14 @@ enum Commands {
         #[arg(long, default_value_t = 3)]
         timeout_secs: u64,
     },
-    /// Generate an HMAC-SHA256 signed `X-Ferry-Trace` token for authenticated public X-Ray diagnosis
+    /// Generate an HMAC-SHA256 signed `X-Ferry-Trace` token for authenticated public X-Ray diagnosis (Levels 1..=3)
     TraceToken {
         /// HMAC secret string or `env://VAR` / `file://PATH` (falls back to `FERRY_TRACE_SECRET` env var)
         #[arg(long)]
         secret: Option<String>,
+        /// Progressive X-Ray verbosity level (`1` = timing & next-hop, `2` = +desc & diag, `3` = +client fp & match tree)
+        #[arg(short = 'l', long, default_value_t = 1)]
+        level: u8,
         /// Optional explicit Unix timestamp (defaults to current UTC epoch seconds)
         #[arg(long)]
         unix_ts: Option<u64>,
@@ -352,7 +355,11 @@ fn main() -> Result<()> {
                 Duration::from_secs(timeout_secs.max(1)),
             )?;
         }
-        Commands::TraceToken { secret, unix_ts } => {
+        Commands::TraceToken {
+            secret,
+            level,
+            unix_ts,
+        } => {
             let raw = match secret.or_else(|| std::env::var("FERRY_TRACE_SECRET").ok()) {
                 Some(s) if !s.trim().is_empty() => resolve_secret(&s)?,
                 _ => bail!(
@@ -365,9 +372,12 @@ fn main() -> Result<()> {
                     .unwrap_or_default()
                     .as_secs()
             });
-            let token = sign_xray_token(raw.as_bytes(), ts);
+            let clamped_lvl = level.clamp(1, 3);
+            let token = sign_xray_token_with_level(raw.as_bytes(), ts, clamped_lvl);
             println!("{token}");
-            eprintln!("# Ready-to-use curl header:\n#   -H \"X-Ferry-Trace: {token}\"");
+            eprintln!(
+                "# Ready-to-use curl header (level={clamped_lvl}):\n#   -H \"X-Ferry-Trace: {token}\""
+            );
         }
         Commands::Tap {
             admin,

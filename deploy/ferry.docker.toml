@@ -52,7 +52,8 @@ inject_header = true
 [plugins.std_headers]
 category = "headers"
 request_set = { "X-Ferry-Tenant" = "$tenant" }
-response_set = { "X-Powered-By" = "Ferry/0.1", "X-Request-Id" = "$request_id", "X-Served-SubCluster" = "$upstream_subcluster", "X-Ferry-Tags" = "$tags" }
+# Public responses emit only X-Request-Id by default (zero topology leakage); pass X-Ferry-Trace: 1|2|3 for progressive diagnostics
+response_set = {}
 
 [plugins.compliance_audit]
 category = "audit_log"
@@ -78,7 +79,7 @@ trusted_proxies = ["127.0.0.1/32", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/1
 type = "direct_response"
 status = 200
 content_type = "text/plain; charset=utf-8"
-body = "pong"
+body = "pong\n"
 
 [ingress.upstreams.api_pool]
 type = "upstream_pool"

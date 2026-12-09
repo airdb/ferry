@@ -17,9 +17,10 @@ use ferry_escaper::{
 use ferry_fingerprint::{evaluate_client_fingerprint, parse_tls_client_hello, FpStatsHub};
 use ferry_mirror::MirrorStatsHub;
 use ferry_trace::{
-    convert_trace_steps, format_proxy_status_scoped, format_server_timing, redact_header_map,
-    DomainTraceDetail, FlightRecorder, MatchStepRecord, ProxyStatusMode, RequestTimeline,
-    RequestTrace, StageOutcome, StageSpan, TraceContext,
+    convert_trace_steps, format_match_steps_compact, format_proxy_status_scoped,
+    format_server_timing_with_desc, redact_header_map, sanitize_header_val, DomainTraceDetail,
+    FlightRecorder, MatchStepRecord, ProxyStatusMode, RequestTimeline, RequestTrace, StageOutcome,
+    StageSpan, TraceContext,
 };
 use ferry_transport::HttpKeepAlivePool;
 use http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
@@ -61,6 +62,7 @@ struct EgressTraceState {
     ssrf_checked: bool,
     ssrf_blocked_ip: Option<String>,
     dialed_addr: Option<String>,
+    conn_reused: Option<bool>,
     tunnel_mode: bool,
     close_reason: Option<String>,
     parent_proxy_status: Option<String>,
@@ -329,6 +331,8 @@ impl EgressServer {
             query,
             headers,
         );
+        // Align request & timeline clock origin to entry `parse_t0` so `sum(stages) <= total`
+        ctx.start_time = parse_t0;
         ctx.direction = TrafficDirection::Egress;
         ctx.dst_host = Some(dst_host.clone());
         ctx.dst_port = Some(dst_port);
@@ -358,6 +362,7 @@ impl EgressServer {
             ssrf_checked: false,
             ssrf_blocked_ip: None,
             dialed_addr: None,
+            conn_reused: None,
             tunnel_mode: method == Method::CONNECT,
             close_reason: None,
             parent_proxy_status: None,
@@ -689,6 +694,7 @@ impl EgressServer {
             hop: trace_ctx.hop,
             via: trace_ctx.next_via(&node_id),
             xray: trace_ctx.xray,
+            xray_header: trace_ctx.downstream_xray_header(),
         };
 
         // 5a. HTTPS CONNECT Tunnel
@@ -761,20 +767,15 @@ impl EgressServer {
                 .body(full_body(Bytes::new()))
                 .unwrap();
 
-            // Attach X-Request-Id, and on X-Ray (or parent headers) attach Server-Timing & Proxy-Status on CONNECT 200!
-            attach_standard_headers(
-                resp.headers_mut(),
-                &node_id,
-                &ctx.request_id,
-                "OK",
+            // Attach X-Request-Id, and on X-Ray (Level 1/2/3) or parent headers attach progressive diagnostic headers on CONNECT 200!
+            inject_egress_trace_headers(
+                &ctx,
+                &tstate,
                 200,
-                tstate.dialed_addr.as_deref(),
+                "OK",
                 None,
-                &trace_ctx,
-                tstate.timeline.stages(),
                 tstate.timeline.total_ms(),
-                tstate.parent_proxy_status.as_deref(),
-                tstate.parent_server_timing.as_deref(),
+                resp.headers_mut(),
             );
             let captured_resp_headers = resp.headers().clone();
 
@@ -999,6 +1000,7 @@ impl EgressServer {
                         | "keep-alive"
                         | "x-ferry-hop"
                         | "x-ferry-via"
+                        | "x-ferry-trace"
                 ) {
                     continue;
                 }
@@ -1026,6 +1028,9 @@ impl EgressServer {
                     HeaderName::from_static("x-ferry-via"),
                     trace_ctx.next_via(&node_id),
                 );
+            if let Some(xh) = trace_ctx.downstream_xray_header() {
+                out_req = out_req.header(HeaderName::from_static("x-ferry-trace"), xh);
+            }
             out_req.body(Full::new(b)).unwrap()
         };
 
@@ -1184,6 +1189,7 @@ impl EgressServer {
                 }
             }
         };
+        tstate.conn_reused = Some(reused);
         ctx.upstream_addr = tstate.dialed_addr.clone();
 
         let sc = resp.status();
@@ -1262,23 +1268,14 @@ impl EgressServer {
             resp_headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
         }
         let total_ms = tstate.timeline.total_ms();
-        let next_hop_str = tstate
-            .dialed_addr
-            .clone()
-            .unwrap_or_else(|| format_host_port(&tstate.dst_host, tstate.dst_port));
-        attach_standard_headers(
-            resp_headers,
-            &tstate.node_id,
-            &ctx.request_id,
-            reason_code,
+        inject_egress_trace_headers(
+            ctx,
+            tstate,
             status,
-            Some(&next_hop_str),
+            reason_code,
             detail,
-            &tstate.trace_ctx,
-            tstate.timeline.stages(),
             total_ms,
-            tstate.parent_proxy_status.as_deref(),
-            tstate.parent_server_timing.as_deref(),
+            resp_headers,
         );
         self.record_trace_snapshot(ctx, tstate, status, reason_code, detail, resp_headers);
     }
@@ -1395,6 +1392,109 @@ impl EgressServer {
     }
 }
 
+fn inject_egress_trace_headers(
+    ctx: &RequestContext,
+    tstate: &EgressTraceState,
+    status: u16,
+    reason_code: &str,
+    detail: Option<&str>,
+    total_ms: f64,
+    headers: &mut HeaderMap,
+) {
+    let next_hop_str = tstate.dialed_addr.clone().unwrap_or_else(|| {
+        if tstate.escaper_kind.as_deref() == Some("deny") {
+            "deny".to_string()
+        } else {
+            format_host_port(&tstate.dst_host, tstate.dst_port)
+        }
+    });
+    attach_standard_headers(
+        headers,
+        &tstate.node_id,
+        &ctx.request_id,
+        reason_code,
+        status,
+        Some(&next_hop_str),
+        detail,
+        &tstate.trace_ctx,
+        tstate.timeline.stages(),
+        total_ms,
+        tstate.parent_proxy_status.as_deref(),
+        tstate.parent_server_timing.as_deref(),
+    );
+
+    let lvl = tstate.trace_ctx.xray_level;
+    if lvl >= 2 {
+        let conn_str = if tstate.tunnel_mode && status == 200 {
+            "tunnel"
+        } else {
+            match tstate.conn_reused {
+                Some(true) => "reused",
+                Some(false) => "new",
+                None => "none",
+            }
+        };
+        let ssrf_str = if tstate.ssrf_checked {
+            "checked"
+        } else {
+            "bypass"
+        };
+        let diag = sanitize_header_val(&format!(
+            "hop={} listener={} policy={} escaper={}({}) dst={} conn={} ssrf={}",
+            tstate.trace_ctx.hop,
+            ctx.listener_name,
+            tstate.policy_name.as_deref().unwrap_or("-"),
+            tstate.escaper_name.as_deref().unwrap_or("-"),
+            tstate.escaper_kind.as_deref().unwrap_or("-"),
+            format_host_port(&tstate.dst_host, tstate.dst_port),
+            conn_str,
+            ssrf_str,
+        ));
+        if let Ok(v) = HeaderValue::from_str(&diag) {
+            headers.insert(HeaderName::from_static("x-ferry-diag"), v);
+        }
+    }
+    if lvl >= 3 {
+        let fp = &ctx.client.fingerprint;
+        let fam = if fp.client_family.is_empty() {
+            "-"
+        } else {
+            &fp.client_family
+        };
+        let dev = if fp.device_type.is_empty() {
+            "-"
+        } else {
+            &fp.device_type
+        };
+        let anom = if fp.anomalies.is_empty() {
+            "-".to_string()
+        } else {
+            fp.anomalies.join("|")
+        };
+        let cli_diag = sanitize_header_val(&format!(
+            "ip={}({}) geo={}/{} user={} fp={}({}) ja4={} ja4h={} anom={}",
+            ctx.client.real_ip,
+            format!("{:?}", ctx.client.ip_source).to_ascii_lowercase(),
+            ctx.geo.country.as_deref().unwrap_or("-"),
+            ctx.geo.region.as_deref().unwrap_or("-"),
+            ctx.auth_user.as_deref().unwrap_or("-"),
+            fam,
+            dev,
+            fp.ja4.as_deref().unwrap_or("-"),
+            fp.ja4h.as_deref().unwrap_or("-"),
+            anom,
+        ));
+        if let Ok(v) = HeaderValue::from_str(&cli_diag) {
+            headers.insert(HeaderName::from_static("x-ferry-diag-client"), v);
+        }
+        let match_diag =
+            format_match_steps_compact(&tstate.match_steps, Some(&tstate.dns_resolved_ips));
+        if let Ok(v) = HeaderValue::from_str(&match_diag) {
+            headers.insert(HeaderName::from_static("x-ferry-diag-match"), v);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn attach_standard_headers(
     headers: &mut HeaderMap,
@@ -1410,11 +1510,12 @@ fn attach_standard_headers(
     parent_proxy_status: Option<&str>,
     parent_server_timing: Option<&str>,
 ) {
+    let lvl = trace_ctx.xray_level;
     if let Ok(v) = HeaderValue::from_str(request_id) {
         headers.insert(HeaderName::from_static("x-request-id"), v);
     }
-    if status >= 400 || reason_code != "OK" || parent_proxy_status.is_some() || trace_ctx.xray {
-        let mode = if trace_ctx.xray {
+    if status >= 400 || reason_code != "OK" || parent_proxy_status.is_some() || lvl >= 1 {
+        let mode = if lvl >= 1 {
             ProxyStatusMode::Verbose
         } else {
             ProxyStatusMode::Safe
@@ -1433,8 +1534,17 @@ fn attach_standard_headers(
             headers.insert(HeaderName::from_static("proxy-status"), v);
         }
     }
-    if trace_ctx.xray {
-        let st = format_server_timing(node_id, stages, total_ms, parent_server_timing);
+    if lvl >= 1 {
+        if let Ok(v) = HeaderValue::from_str(&trace_ctx.trace_id) {
+            headers.insert(HeaderName::from_static("x-trace-id"), v);
+        }
+        let st = format_server_timing_with_desc(
+            node_id,
+            stages,
+            total_ms,
+            parent_server_timing,
+            lvl >= 2,
+        );
         if let Ok(v) = HeaderValue::from_str(&st) {
             headers.insert(HeaderName::from_static("server-timing"), v);
         }

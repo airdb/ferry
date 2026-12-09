@@ -143,6 +143,16 @@ pub fn validate_config(cfg: &FerryConfig) -> Result<(), ProxyError> {
                 )));
             }
         }
+        if let Some(sm) = &l.slash_mode {
+            if !matches!(
+                sm.trim().to_ascii_lowercase().as_str(),
+                "merge" | "redirect" | "reject" | "preserve"
+            ) {
+                return Err(ProxyError::Config(format!(
+                    "listener '{name}' invalid slash_mode '{sm}'; expected 'merge' | 'redirect' | 'reject' | 'preserve'"
+                )));
+            }
+        }
     }
 
     for (tname, tenant) in &cfg.tenants {

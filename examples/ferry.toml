@@ -107,7 +107,8 @@ inject_header = true
 [plugins.std_headers]
 category = "headers"
 request_set = { "X-Ferry-Tenant" = "$tenant" }
-response_set = { "X-Powered-By" = "Ferry/0.1", "X-Request-Id" = "$request_id", "X-Served-SubCluster" = "$upstream_subcluster" }
+# Public responses emit only X-Request-Id by default (zero topology leakage); pass X-Ferry-Trace: 1|2|3 for progressive diagnostics
+response_set = {}
 
 [plugins.compliance_audit]
 category = "audit_log"
@@ -164,7 +165,7 @@ body = '{"error":"not found"}'
 type = "direct_response"
 status = 200
 content_type = "text/plain; charset=utf-8"
-body = "pong"
+body = "pong\n"
 
 [ingress.upstreams.api_pool]
 type = "upstream_pool"

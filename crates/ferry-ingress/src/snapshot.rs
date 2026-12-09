@@ -571,9 +571,22 @@ impl CompiledIngressSnapshot {
             .unwrap_or_else(|| "127.0.0.1:8080".parse().unwrap());
         let client = ClientInfo::direct(SocketAddr::new(remote_ip, 50000), local_addr);
 
-        let (path, query) = match req.path.split_once('?') {
+        let (raw_path, query) = match req.path.split_once('?') {
             Some((p, q)) => (p.to_string(), Some(q.to_string())),
             None => (req.path.clone(), None),
+        };
+        let slash_mode = self
+            .config
+            .listeners
+            .get(&listener)
+            .map(|l| l.effective_slash_mode())
+            .unwrap_or("merge");
+        let path = if slash_mode == "merge" {
+            ferry_core::merge_consecutive_slashes(&raw_path)
+                .0
+                .into_owned()
+        } else {
+            raw_path
         };
 
         let mut ctx = RequestContext::new(

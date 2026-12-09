@@ -9,8 +9,8 @@ use ferry_conn::{
     TrackedStreamBody,
 };
 use ferry_core::{
-    BufferingMode, ClientInfo, IpSource, MetricsStore, PluginAction, ProxyError, RequestContext,
-    SimpleResponse, TrafficDirection,
+    merge_consecutive_slashes, BufferingMode, ClientInfo, IpSource, MetricsStore, PluginAction,
+    ProxyError, RequestContext, SimpleResponse, TrafficDirection,
 };
 use ferry_fingerprint::{
     evaluate_client_fingerprint, peek_tls_client_hello, sanitize_and_inject_fp_headers, FpStatsHub,
@@ -18,9 +18,10 @@ use ferry_fingerprint::{
 };
 use ferry_mirror::MirrorStatsHub;
 use ferry_trace::{
-    convert_trace_steps, format_proxy_status_scoped, format_server_timing, redact_header_map,
-    DomainTraceDetail, FlightRecorder, MatchStepRecord, ProxyStatusMode, RequestTimeline,
-    RequestTrace, StageOutcome, TraceContext, UpstreamAttemptRecord,
+    convert_trace_steps, format_match_steps_compact, format_proxy_status_scoped,
+    format_server_timing_with_desc, redact_header_map, sanitize_header_val, DomainTraceDetail,
+    FlightRecorder, MatchStepRecord, ProxyStatusMode, RequestTimeline, RequestTrace, StageOutcome,
+    TraceContext, UpstreamAttemptRecord,
 };
 use ferry_transport::{parse_proxy_protocol_v1, resolve_client_ip, HttpKeepAlivePool};
 use ferry_upstream::{rewrite_json_model_field, Upstream, UpstreamPool};
@@ -62,6 +63,8 @@ struct IngressTraceState {
     attempts: Vec<UpstreamAttemptRecord>,
     mirrored_to: Option<String>,
     fallback_used: bool,
+    conn_reused: Option<bool>,
+    next_hop_label: Option<String>,
     upstream_proxy_status: Option<String>,
     upstream_server_timing: Option<String>,
 }
@@ -337,7 +340,20 @@ impl IngressServer {
             .or_else(|| req.uri().authority().map(|a| a.as_str()))
             .unwrap_or("")
             .to_string();
-        let path = req.uri().path().to_string();
+        let slash_mode = snap
+            .config
+            .listeners
+            .get(&listener_name)
+            .map(|l| l.effective_slash_mode())
+            .unwrap_or("merge");
+        let raw_uri_path = req.uri().path();
+        let (merged_path_cow, had_consecutive_slashes) = merge_consecutive_slashes(raw_uri_path);
+        let normalized_redirect_target = merged_path_cow.to_string();
+        let path = if slash_mode == "merge" {
+            normalized_redirect_target.clone()
+        } else {
+            raw_uri_path.to_string()
+        };
         let query = req.uri().query().map(ToOwned::to_owned);
         let mut headers = req.headers().clone();
 
@@ -393,6 +409,8 @@ impl IngressServer {
             query,
             headers,
         );
+        // Align request & timeline clock origin to entry `id_t0` so `sum(stages) <= total`
+        ctx.start_time = id_t0;
         ctx.tenant_id = tenant.id.clone();
         let trace_ctx = TraceContext::from_headers_verified(
             &ctx.request_headers,
@@ -443,9 +461,79 @@ impl IngressServer {
             attempts: Vec::new(),
             mirrored_to: None,
             fallback_used: false,
+            conn_reused: None,
+            next_hop_label: None,
             upstream_proxy_status: None,
             upstream_server_timing: None,
         };
+
+        // Consecutive-slash policy enforcement (`slash_mode = "reject" | "redirect"`)
+        if had_consecutive_slashes && matches!(slash_mode, "reject" | "redirect") {
+            if slash_mode == "reject" {
+                let msg = "consecutive slashes in URI path are prohibited";
+                ctx.audit_verdict = "BLOCK_MALFORMED_PATH".into();
+                ctx.response_status = Some(StatusCode::BAD_REQUEST);
+                let mut resp =
+                    simple_to_hyper(SimpleResponse::new(StatusCode::BAD_REQUEST, msg));
+                self.finalize_and_record(
+                    &ctx,
+                    &mut tstate,
+                    400,
+                    "ING_MALFORMED_PATH",
+                    Some(msg),
+                    resp.headers_mut(),
+                );
+                self.metrics.record_request(
+                    &ctx.request_id,
+                    &ctx.tenant_id,
+                    "-",
+                    &ctx.client.real_ip.to_string(),
+                    &ctx.method,
+                    &ctx.host,
+                    &ctx.path,
+                    400,
+                    ctx.elapsed_ms(),
+                    ctx.bytes_in,
+                    0,
+                    Some("ING_MALFORMED_PATH"),
+                );
+                return Ok(resp);
+            } else {
+                let loc = match &ctx.query {
+                    Some(q) if !q.is_empty() => format!("{normalized_redirect_target}?{q}"),
+                    _ => normalized_redirect_target,
+                };
+                ctx.response_status = Some(StatusCode::PERMANENT_REDIRECT);
+                let mut sresp = SimpleResponse::new(StatusCode::PERMANENT_REDIRECT, Bytes::new());
+                if let Ok(hv) = HeaderValue::from_str(&loc) {
+                    sresp.headers.insert(header::LOCATION, hv);
+                }
+                let mut resp = simple_to_hyper(sresp);
+                self.finalize_and_record(
+                    &ctx,
+                    &mut tstate,
+                    308,
+                    "ING_SLASH_REDIRECT",
+                    Some(&loc),
+                    resp.headers_mut(),
+                );
+                self.metrics.record_request(
+                    &ctx.request_id,
+                    &ctx.tenant_id,
+                    "-",
+                    &ctx.client.real_ip.to_string(),
+                    &ctx.method,
+                    &ctx.host,
+                    &ctx.path,
+                    308,
+                    ctx.elapsed_ms(),
+                    ctx.bytes_in,
+                    0,
+                    None,
+                );
+                return Ok(resp);
+            }
+        }
 
         // Multi-hop loop check (`X-Ferry-Via` / `X-Ferry-Hop`)
         if let Some(loop_err) = trace_ctx.check_loop(&node_id, snap.max_hops) {
@@ -780,6 +868,7 @@ impl IngressServer {
                 content_type,
             } => {
                 let ut0 = tstate.timeline.begin();
+                tstate.next_hop_label = Some(format!("direct:{}", route.upstream_name));
                 let mut sresp = Upstream::direct_response_value(*status, body.clone(), content_type);
                 ctx.response_status = Some(sresp.status);
                 ctx.response_headers = sresp.headers.clone();
@@ -806,6 +895,7 @@ impl IngressServer {
             }
             Upstream::StaticFs(fs) => {
                 let ut0 = tstate.timeline.begin();
+                tstate.next_hop_label = Some(format!("static_fs:{}", route.upstream_name));
                 let mut sresp = fs.serve(&ctx).await;
                 ctx.response_status = Some(sresp.status);
                 ctx.response_headers = sresp.headers.clone();
@@ -1028,6 +1118,8 @@ impl IngressServer {
                                 continue;
                             }
 
+                            tstate.conn_reused = Some(reused);
+                            tstate.next_hop_label = Some(peer_addr.clone());
                             tstate.attempts.push(UpstreamAttemptRecord {
                                 attempt,
                                 target: peer_addr.clone(),
@@ -1258,6 +1350,7 @@ impl IngressServer {
         entry: ferry_cache::CacheEntry,
         cache_tag: &'static str,
     ) -> Response<ProxyBody> {
+        tstate.next_hop_label = Some(format!("cache:{cache_tag}"));
         let status = StatusCode::from_u16(entry.status).unwrap_or(StatusCode::OK);
         let mut sresp = SimpleResponse::new(status, entry.body);
         sresp.headers.clear();
@@ -1366,48 +1459,15 @@ impl IngressServer {
         if status != 101 && self.conn_mgr.drain().is_draining() {
             resp_headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
         }
-        if let Ok(v) = HeaderValue::from_str(&ctx.request_id) {
-            resp_headers.insert(HeaderName::from_static("x-request-id"), v);
-        }
-        if status >= 400
-            || reason_code != "OK"
-            || tstate.upstream_proxy_status.is_some()
-            || tstate.trace_ctx.xray
-        {
-            let mode = if tstate.trace_ctx.xray {
-                ProxyStatusMode::Verbose
-            } else {
-                ProxyStatusMode::Safe
-            };
-            let next_hop = ctx
-                .upstream_addr
-                .as_deref()
-                .or_else(|| tstate.attempts.last().map(|a| a.target.as_str()));
-            let ps = format_proxy_status_scoped(
-                mode,
-                &tstate.node_id,
-                &ctx.request_id,
-                reason_code,
-                status,
-                next_hop,
-                detail,
-                tstate.upstream_proxy_status.as_deref(),
-            );
-            if let Ok(v) = HeaderValue::from_str(&ps) {
-                resp_headers.insert(HeaderName::from_static("proxy-status"), v);
-            }
-        }
-        if tstate.trace_ctx.xray {
-            let st = format_server_timing(
-                &tstate.node_id,
-                tstate.timeline.stages(),
-                total_ms,
-                tstate.upstream_server_timing.as_deref(),
-            );
-            if let Ok(v) = HeaderValue::from_str(&st) {
-                resp_headers.insert(HeaderName::from_static("server-timing"), v);
-            }
-        }
+        inject_ingress_trace_headers(
+            ctx,
+            tstate,
+            status,
+            reason_code,
+            detail,
+            total_ms,
+            resp_headers,
+        );
         self.record_trace_snapshot(ctx, tstate, status, reason_code, detail, resp_headers);
     }
 
@@ -1658,6 +1718,7 @@ impl IngressServer {
                     | "traceparent"
                     | "x-ferry-hop"
                     | "x-ferry-via"
+                    | "x-ferry-trace"
             ) {
                 continue;
             }
@@ -1676,7 +1737,11 @@ impl IngressServer {
             .header(
                 HeaderName::from_static("x-ferry-via"),
                 trace_ctx.next_via(node_id),
-            )
+            );
+        if let Some(xh) = trace_ctx.downstream_xray_header() {
+            req_builder = req_builder.header(HeaderName::from_static("x-ferry-trace"), xh);
+        }
+        req_builder = req_builder
             .header(
                 HeaderName::from_static("x-real-ip"),
                 ctx.client.real_ip.to_string(),
@@ -1762,44 +1827,24 @@ impl IngressServer {
             Some(format!("{target_addr} ({subcluster}) -> 101")),
         );
 
+        tstate.conn_reused = Some(false);
+        tstate.next_hop_label = Some(target_addr.clone());
+
         let mut client_resp = Response::builder()
             .status(StatusCode::SWITCHING_PROTOCOLS)
             .body(full_body(Bytes::new()))
             .unwrap();
         *client_resp.headers_mut() = ctx.response_headers.clone();
-        if let Ok(v) = HeaderValue::from_str(&ctx.request_id) {
-            client_resp
-                .headers_mut()
-                .insert(HeaderName::from_static("x-request-id"), v);
-        }
-        if tstate.trace_ctx.xray {
-            let ps = format_proxy_status_scoped(
-                ProxyStatusMode::Verbose,
-                &tstate.node_id,
-                &ctx.request_id,
-                "OK",
-                101,
-                Some(&target_addr),
-                None,
-                None,
-            );
-            if let Ok(v) = HeaderValue::from_str(&ps) {
-                client_resp
-                    .headers_mut()
-                    .insert(HeaderName::from_static("proxy-status"), v);
-            }
-            let st = format_server_timing(
-                &tstate.node_id,
-                tstate.timeline.stages(),
-                tstate.timeline.total_ms(),
-                None,
-            );
-            if let Ok(v) = HeaderValue::from_str(&st) {
-                client_resp
-                    .headers_mut()
-                    .insert(HeaderName::from_static("server-timing"), v);
-            }
-        }
+        let hs_ms = tstate.timeline.total_ms();
+        inject_ingress_trace_headers(
+            &ctx,
+            &tstate,
+            101,
+            "OK",
+            None,
+            hs_ms,
+            client_resp.headers_mut(),
+        );
         let captured_headers = client_resp.headers().clone();
 
         let srv_c = Arc::clone(self);
@@ -1857,6 +1902,131 @@ impl IngressServer {
         });
 
         client_resp
+    }
+}
+
+fn inject_ingress_trace_headers(
+    ctx: &RequestContext,
+    tstate: &IngressTraceState,
+    status: u16,
+    reason_code: &str,
+    detail: Option<&str>,
+    total_ms: f64,
+    resp_headers: &mut HeaderMap,
+) {
+    let lvl = tstate.trace_ctx.xray_level;
+    if let Ok(v) = HeaderValue::from_str(&ctx.request_id) {
+        resp_headers.insert(HeaderName::from_static("x-request-id"), v);
+    }
+    if status >= 400
+        || reason_code != "OK"
+        || tstate.upstream_proxy_status.is_some()
+        || lvl >= 1
+    {
+        let mode = if lvl >= 1 {
+            ProxyStatusMode::Verbose
+        } else {
+            ProxyStatusMode::Safe
+        };
+        let next_hop = ctx
+            .upstream_addr
+            .as_deref()
+            .or(tstate.next_hop_label.as_deref())
+            .or_else(|| tstate.attempts.last().map(|a| a.target.as_str()));
+        let ps = format_proxy_status_scoped(
+            mode,
+            &tstate.node_id,
+            &ctx.request_id,
+            reason_code,
+            status,
+            next_hop,
+            detail,
+            tstate.upstream_proxy_status.as_deref(),
+        );
+        if let Ok(v) = HeaderValue::from_str(&ps) {
+            resp_headers.insert(HeaderName::from_static("proxy-status"), v);
+        }
+    }
+    if lvl >= 1 {
+        if let Ok(v) = HeaderValue::from_str(&tstate.trace_ctx.trace_id) {
+            resp_headers.insert(HeaderName::from_static("x-trace-id"), v);
+        }
+        let st = format_server_timing_with_desc(
+            &tstate.node_id,
+            tstate.timeline.stages(),
+            total_ms,
+            tstate.upstream_server_timing.as_deref(),
+            lvl >= 2,
+        );
+        if let Ok(v) = HeaderValue::from_str(&st) {
+            resp_headers.insert(HeaderName::from_static("server-timing"), v);
+        }
+    }
+    if lvl >= 2 {
+        let conn_str = match tstate.conn_reused {
+            Some(true) => "reused",
+            Some(false) => "new",
+            None => "none",
+        };
+        let tags_str = if ctx.tags.is_empty() {
+            "-".to_string()
+        } else {
+            ctx.tags.join("|")
+        };
+        let diag = sanitize_header_val(&format!(
+            "hop={} tenant={} route={} upstream={} sub={} conn={} tries={} cache={} mode={} tags={}",
+            tstate.trace_ctx.hop,
+            ctx.tenant_id,
+            ctx.route_name.as_deref().unwrap_or("-"),
+            ctx.escaper_name.as_deref().unwrap_or("-"),
+            ctx.upstream_subcluster.as_deref().unwrap_or("-"),
+            conn_str,
+            ctx.retries,
+            ctx.cache_status,
+            format!("{:?}", ctx.buffering).to_ascii_lowercase(),
+            tags_str,
+        ));
+        if let Ok(v) = HeaderValue::from_str(&diag) {
+            resp_headers.insert(HeaderName::from_static("x-ferry-diag"), v);
+        }
+    }
+    if lvl >= 3 {
+        let fp = &ctx.client.fingerprint;
+        let fam = if fp.client_family.is_empty() {
+            "-"
+        } else {
+            &fp.client_family
+        };
+        let dev = if fp.device_type.is_empty() {
+            "-"
+        } else {
+            &fp.device_type
+        };
+        let anom = if fp.anomalies.is_empty() {
+            "-".to_string()
+        } else {
+            fp.anomalies.join("|")
+        };
+        let cli_diag = sanitize_header_val(&format!(
+            "ip={}({}) geo={}/{} user={} fp={}({}) ja4={} ja4h={} anom={}",
+            ctx.client.real_ip,
+            format!("{:?}", ctx.client.ip_source).to_ascii_lowercase(),
+            ctx.geo.country.as_deref().unwrap_or("-"),
+            ctx.geo.region.as_deref().unwrap_or("-"),
+            ctx.auth_user.as_deref().unwrap_or("-"),
+            fam,
+            dev,
+            fp.ja4.as_deref().unwrap_or("-"),
+            fp.ja4h.as_deref().unwrap_or("-"),
+            anom,
+        ));
+        if let Ok(v) = HeaderValue::from_str(&cli_diag) {
+            resp_headers.insert(HeaderName::from_static("x-ferry-diag-client"), v);
+        }
+        let match_diag = format_match_steps_compact(&tstate.match_steps, None);
+        if let Ok(v) = HeaderValue::from_str(&match_diag) {
+            resp_headers.insert(HeaderName::from_static("x-ferry-diag-match"), v);
+        }
     }
 }
 
@@ -1980,7 +2150,12 @@ async fn forward_once(
             if is_hop_by_hop(&lower)
                 || matches!(
                     lower.as_str(),
-                    "content-length" | "x-request-id" | "traceparent" | "x-ferry-hop" | "x-ferry-via"
+                    "content-length"
+                        | "x-request-id"
+                        | "traceparent"
+                        | "x-ferry-hop"
+                        | "x-ferry-via"
+                        | "x-ferry-trace"
                 )
                 || (host_override.is_some() && lower == "host")
                 || (api_key_override.is_some() && lower == "authorization")
@@ -2015,6 +2190,9 @@ async fn forward_once(
                 ctx.client.real_ip.to_string(),
             )
             .header(HeaderName::from_static("x-forwarded-proto"), &ctx.scheme);
+        if let Some(xh) = trace_ctx.downstream_xray_header() {
+            req_builder = req_builder.header(HeaderName::from_static("x-ferry-trace"), xh);
+        }
 
         let xff_val = match ctx.header_str("x-forwarded-for") {
             Some(existing) if !existing.is_empty() => format!("{existing}, {}", ctx.client.real_ip),
@@ -2206,5 +2384,135 @@ mod tests {
         let mut normal = HeaderMap::new();
         normal.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
         assert!(!is_upgrade_request(&normal));
+    }
+
+    #[test]
+    fn test_progressive_ingress_trace_headers_levels_0_1_2_3_and_clock_origin() {
+        let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let id_t0 = Instant::now();
+        std::thread::sleep(Duration::from_micros(50));
+
+        let mut client = ClientInfo::direct(peer, local);
+        client.fingerprint.client_family = "curl".into();
+        client.fingerprint.device_type = "cli".into();
+        client.fingerprint.ja4h = Some("ge11nn030000_000000000000_000000000000".into());
+
+        let mut ctx = RequestContext::new(
+            "http_8080",
+            client,
+            "GET",
+            "http",
+            "HTTP/1.1",
+            "127.0.0.1:8080",
+            "/ping",
+            None,
+            HeaderMap::new(),
+        );
+        // Align clock origin to `id_t0`
+        ctx.start_time = id_t0;
+        ctx.tenant_id = "commerce".into();
+        ctx.route_name = Some("health".into());
+        ctx.escaper_name = Some("health_ok".into());
+
+        let mut timeline = RequestTimeline::new(ctx.start_time);
+        timeline.end_stage(
+            "client_identity",
+            id_t0,
+            StageOutcome::Ok,
+            Some("ip=127.0.0.1 src=Direct country=-".into()),
+        );
+        let rt0 = timeline.begin();
+        timeline.end_stage(
+            "route_match",
+            rt0,
+            StageOutcome::Ok,
+            Some("health -> health_ok".into()),
+        );
+        let total_ms = timeline.total_ms();
+        let stage_sum: f64 = timeline.stages().iter().map(|s| s.duration_ms).sum();
+        assert!(
+            stage_sum <= total_ms + 0.002,
+            "expected sum(stages)={stage_sum} <= total={total_ms}"
+        );
+
+        let steps = vec![
+            MatchStepRecord {
+                rule: "orders_v1".into(),
+                priority: 100,
+                outcome: "skipped".into(),
+                reason: "path_mismatch".into(),
+            },
+            MatchStepRecord {
+                rule: "health".into(),
+                priority: 50,
+                outcome: "matched".into(),
+                reason: "path_exact=/ping".into(),
+            },
+        ];
+
+        let run_at_level = |lvl_hdr: Option<&'static str>| -> HeaderMap {
+            let mut req_h = HeaderMap::new();
+            if let Some(v) = lvl_hdr {
+                req_h.insert("x-ferry-trace", HeaderValue::from_static(v));
+            }
+            let tc = TraceContext::from_headers(&req_h);
+            let tstate = IngressTraceState {
+                node_id: "ferry-docker-edge".into(),
+                trace_ctx: tc,
+                timeline: timeline.clone(),
+                match_steps: steps.clone(),
+                attempts: Vec::new(),
+                mirrored_to: None,
+                fallback_used: false,
+                conn_reused: None,
+                next_hop_label: Some("direct:health_ok".into()),
+                upstream_proxy_status: None,
+                upstream_server_timing: None,
+            };
+            let mut out = HeaderMap::new();
+            inject_ingress_trace_headers(&ctx, &tstate, 200, "OK", None, total_ms, &mut out);
+            out
+        };
+
+        // Level 0: ONLY x-request-id on 200 OK (zero topology leakage)
+        let h0 = run_at_level(None);
+        assert!(h0.contains_key("x-request-id"));
+        assert!(!h0.contains_key("x-trace-id"));
+        assert!(!h0.contains_key("proxy-status"));
+        assert!(!h0.contains_key("server-timing"));
+        assert!(!h0.contains_key("x-ferry-diag"));
+
+        // Level 1: x-request-id + x-trace-id + proxy-status (with next-hop) + clean server-timing (no ;desc)
+        let h1 = run_at_level(Some("1"));
+        assert!(h1.contains_key("x-trace-id"));
+        assert_eq!(
+            h1.get("proxy-status").unwrap().to_str().unwrap(),
+            "ferry-docker-edge; next-hop=\"direct:health_ok\"; received-status=200"
+        );
+        let st1 = h1.get("server-timing").unwrap().to_str().unwrap();
+        assert!(!st1.contains(";desc="), "Level 1 must stay compact: {st1}");
+        assert!(!h1.contains_key("x-ferry-diag"));
+        assert!(!h1.contains_key("x-ferry-diag-client"));
+
+        // Level 2: adds ;desc in server-timing + x-ferry-diag, still omits client/match headers
+        let h2 = run_at_level(Some("2"));
+        let st2 = h2.get("server-timing").unwrap().to_str().unwrap();
+        assert!(st2.contains(";desc=\"health -> health_ok\""), "got: {st2}");
+        let diag2 = h2.get("x-ferry-diag").unwrap().to_str().unwrap();
+        assert!(
+            diag2.contains("tenant=commerce route=health upstream=health_ok sub=- conn=none"),
+            "got: {diag2}"
+        );
+        assert!(!h2.contains_key("x-ferry-diag-client"));
+        assert!(!h2.contains_key("x-ferry-diag-match"));
+
+        // Level 3: adds x-ferry-diag-client + x-ferry-diag-match
+        let h3 = run_at_level(Some("3"));
+        assert!(h3.contains_key("x-ferry-diag"));
+        let c3 = h3.get("x-ferry-diag-client").unwrap().to_str().unwrap();
+        assert!(c3.contains("ip=127.0.0.1(direct)") && c3.contains("fp=curl(cli)"));
+        let m3 = h3.get("x-ferry-diag-match").unwrap().to_str().unwrap();
+        assert_eq!(m3, "orders_v1:skipped(path_mismatch) -> health:matched");
     }
 }

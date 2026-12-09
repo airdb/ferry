@@ -678,10 +678,10 @@ upstream = "backend"
     }
 
     // 3. P0-2: Admin RBAC verification (`:9090`)
-    // `/ping` stays open without auth
-    let (st, _, body) = send_http(admin_addr, "GET", "/ping", &[]).await;
+    // `/ping` (and `///ping` merged) stays open without auth
+    let (st, _, body) = send_http(admin_addr, "GET", "///ping", &[]).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(body, "pong");
+    assert_eq!(body, "pong\n");
 
     // `/api/health` without token -> 401
     let (st, _, _) = send_http(admin_addr, "GET", "/api/health", &[]).await;
@@ -915,7 +915,7 @@ upstream = "ws_pool"
 
     let (ping_st, _, ping_body) = send_http(admin_addr, "GET", "/ping", &[]).await;
     assert_eq!(ping_st, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(ping_body, "draining");
+    assert_eq!(ping_body, "draining\n");
 
     let (st_draining, hdrs_draining, _) =
         send_http(proxy_addr, "GET", "/hello", &[("Host", "live.acme.test")]).await;
@@ -1107,11 +1107,11 @@ escaper = "direct_local"
         .unwrap()
         .contains("ING_FP_BLOCKED"));
 
-    // C. Ingress: Condition DSL `fp.family == "python"` routes Python SDK to 403!
+    // C. Ingress: Condition DSL `fp.family == "python"` routes Python SDK to 403 (even with `///browser-only` slash-evasion attempt!)
     let (st_dsl, _, body_dsl) = send_http(
         proxy_addr,
         "GET",
-        "/browser-only",
+        "///browser-only",
         &[
             ("Host", "fp.acme.test"),
             ("User-Agent", "python-requests/2.32.0"),
@@ -1159,6 +1159,130 @@ escaper = "direct_local"
     assert_eq!(fp_stats["top_ja4"][0]["fingerprint"], live_ja4);
 
     drop(connect_sock);
+    let _ = tx.send(true);
+    let _ = srv_handle.await;
+}
+
+#[tokio::test]
+async fn test_progressive_xray_trace_levels_0_1_2_3() {
+    let proxy_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_probe.local_addr().unwrap();
+    drop(proxy_probe);
+
+    let admin_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_probe.local_addr().unwrap();
+    drop(admin_probe);
+
+    let cfg_toml = format!(
+        r#"
+[basic]
+name = "ferry-xray-e2e"
+graceful_shutdown_secs = 2
+admin_addr = "{admin_addr}"
+
+[listeners.http]
+addr = "{proxy_addr}"
+
+[tenants.commerce]
+hosts = ["api.example.com"]
+
+[upstreams.health_ok]
+type = "direct_response"
+status = 200
+body = "pong\n"
+
+[routes.orders_only]
+listener = "http"
+tenant = "commerce"
+hosts = ["api.example.com"]
+path_prefix = "/v1/orders"
+priority = 100
+upstream = "health_ok"
+
+[routes.health]
+listener = "http"
+tenant = "commerce"
+hosts = ["api.example.com"]
+path_exact = "/ping"
+priority = 50
+upstream = "health_ok"
+"#
+    );
+
+    let cfg: FerryConfig = toml::from_str(&cfg_toml).unwrap();
+    let engine = FerryEngine::new(cfg).unwrap();
+    let (tx, rx) = watch::channel(false);
+    let srv_eng = Arc::clone(&engine);
+    let srv_handle = tokio::spawn(async move {
+        let _ = srv_eng.serve(None, rx).await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    // Level 0: clean public headers (only x-request-id, no proxy-status/server-timing/diag)
+    let (st0, h0, b0) = send_http(proxy_addr, "GET", "/ping", &[("Host", "api.example.com")]).await;
+    assert_eq!(st0, StatusCode::OK);
+    assert_eq!(b0, "pong\n");
+    assert!(h0.contains_key("x-request-id"));
+    assert!(!h0.contains_key("proxy-status"));
+    assert!(!h0.contains_key("server-timing"));
+    assert!(!h0.contains_key("x-ferry-diag"));
+
+    // Level 1: x-trace-id + proxy-status (with next-hop) + compact server-timing
+    let (st1, h1, _) = send_http(
+        proxy_addr,
+        "GET",
+        "/ping",
+        &[("Host", "api.example.com"), ("X-Ferry-Trace", "1")],
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    assert!(h1.contains_key("x-trace-id"));
+    assert!(h1
+        .get("proxy-status")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("next-hop=\"direct:health_ok\""));
+    assert!(!h1
+        .get("server-timing")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains(";desc="));
+    assert!(!h1.contains_key("x-ferry-diag"));
+
+    // Level 2: adds ;desc in server-timing + x-ferry-diag
+    let (_, h2, _) = send_http(
+        proxy_addr,
+        "GET",
+        "/ping",
+        &[("Host", "api.example.com"), ("X-Ferry-Trace", "2")],
+    )
+    .await;
+    assert!(h2
+        .get("server-timing")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains(";desc="));
+    assert!(h2.contains_key("x-ferry-diag"));
+    assert!(!h2.contains_key("x-ferry-diag-match"));
+
+    // Level 3: adds x-ferry-diag-client + x-ferry-diag-match
+    let (_, h3, _) = send_http(
+        proxy_addr,
+        "GET",
+        "/ping",
+        &[("Host", "api.example.com"), ("X-Ferry-Trace", "3")],
+    )
+    .await;
+    assert!(h3.contains_key("x-ferry-diag-client"));
+    let m3 = h3.get("x-ferry-diag-match").unwrap().to_str().unwrap();
+    assert!(
+        m3.contains("orders_only:skipped") && m3.contains("health:matched"),
+        "got: {m3}"
+    );
+
     let _ = tx.send(true);
     let _ = srv_handle.await;
 }

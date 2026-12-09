@@ -10,11 +10,13 @@ pub mod headers;
 pub mod recorder;
 
 pub use context::{
-    sign_xray_token, TraceContext, XRayVerifier, DEFAULT_MAX_HOPS, DEFAULT_XRAY_CLOCK_SKEW_SECS,
+    parse_plain_xray_level, sign_xray_token, sign_xray_token_with_level, TraceContext,
+    XRayVerifier, DEFAULT_MAX_HOPS, DEFAULT_XRAY_CLOCK_SKEW_SECS,
 };
 pub use headers::{
-    format_proxy_status, format_proxy_status_scoped, format_server_timing, redact_header_map,
-    rfc9209_error_token, ProxyStatusMode,
+    format_match_steps_compact, format_proxy_status, format_proxy_status_scoped,
+    format_server_timing, format_server_timing_with_desc, redact_header_map, rfc9209_error_token,
+    sanitize_header_val, ProxyStatusMode,
 };
 pub use recorder::{
     convert_trace_steps, DomainTraceDetail, FlightRecorder, MatchStepRecord, ReasonCountRow,
