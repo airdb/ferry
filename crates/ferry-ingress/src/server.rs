@@ -2412,8 +2412,8 @@ mod tests {
         // Align clock origin to `id_t0`
         ctx.start_time = id_t0;
         ctx.tenant_id = "commerce".into();
-        ctx.route_name = Some("health".into());
-        ctx.escaper_name = Some("health_ok".into());
+        ctx.route_name = Some("ping".into());
+        ctx.escaper_name = Some("ping".into());
 
         let mut timeline = RequestTimeline::new(ctx.start_time);
         timeline.end_stage(
@@ -2427,7 +2427,7 @@ mod tests {
             "route_match",
             rt0,
             StageOutcome::Ok,
-            Some("health -> health_ok".into()),
+            Some("ping -> ping".into()),
         );
         let total_ms = timeline.total_ms();
         let stage_sum: f64 = timeline.stages().iter().map(|s| s.duration_ms).sum();
@@ -2444,7 +2444,7 @@ mod tests {
                 reason: "path_mismatch".into(),
             },
             MatchStepRecord {
-                rule: "health".into(),
+                rule: "ping".into(),
                 priority: 50,
                 outcome: "matched".into(),
                 reason: "path_exact=/ping".into(),
@@ -2466,7 +2466,7 @@ mod tests {
                 mirrored_to: None,
                 fallback_used: false,
                 conn_reused: None,
-                next_hop_label: Some("direct:health_ok".into()),
+                next_hop_label: Some("direct:ping".into()),
                 upstream_proxy_status: None,
                 upstream_server_timing: None,
             };
@@ -2488,7 +2488,7 @@ mod tests {
         assert!(h1.contains_key("x-trace-id"));
         assert_eq!(
             h1.get("proxy-status").unwrap().to_str().unwrap(),
-            "ferry-docker-edge; next-hop=\"direct:health_ok\"; received-status=200"
+            "ferry-docker-edge; next-hop=\"direct:ping\"; received-status=200"
         );
         let st1 = h1.get("server-timing").unwrap().to_str().unwrap();
         assert!(!st1.contains(";desc="), "Level 1 must stay compact: {st1}");
@@ -2498,10 +2498,10 @@ mod tests {
         // Level 2: adds ;desc in server-timing + x-ferry-diag, still omits client/match headers
         let h2 = run_at_level(Some("2"));
         let st2 = h2.get("server-timing").unwrap().to_str().unwrap();
-        assert!(st2.contains(";desc=\"health -> health_ok\""), "got: {st2}");
+        assert!(st2.contains(";desc=\"ping -> ping\""), "got: {st2}");
         let diag2 = h2.get("x-ferry-diag").unwrap().to_str().unwrap();
         assert!(
-            diag2.contains("tenant=commerce route=health upstream=health_ok sub=- conn=none"),
+            diag2.contains("tenant=commerce route=ping upstream=ping sub=- conn=none"),
             "got: {diag2}"
         );
         assert!(!h2.contains_key("x-ferry-diag-client"));
@@ -2513,6 +2513,6 @@ mod tests {
         let c3 = h3.get("x-ferry-diag-client").unwrap().to_str().unwrap();
         assert!(c3.contains("ip=127.0.0.1(direct)") && c3.contains("fp=curl(cli)"));
         let m3 = h3.get("x-ferry-diag-match").unwrap().to_str().unwrap();
-        assert_eq!(m3, "orders_v1:skipped(path_mismatch) -> health:matched");
+        assert_eq!(m3, "orders_v1:skipped(path_mismatch) -> ping:matched");
     }
 }

@@ -336,13 +336,13 @@ mod tests {
             "req-01",
             "OK",
             200,
-            Some("direct:health_ok"),
+            Some("direct:ping"),
             None,
             None,
         );
         assert_eq!(
             ok_ps,
-            "ferry-docker-edge; next-hop=\"direct:health_ok\"; received-status=200"
+            "ferry-docker-edge; next-hop=\"direct:ping\"; received-status=200"
         );
 
         // Level 2+ Server-Timing includes ;desc="..." while Level 1 omits it
@@ -351,7 +351,7 @@ mod tests {
             start_offset_ms: 0.01,
             duration_ms: 0.02,
             outcome: StageOutcome::Ok,
-            detail: Some("health -> health_ok".into()),
+            detail: Some("ping -> ping".into()),
         }];
         let st_lvl1 =
             format_server_timing_with_desc("ferry-edge", &st_with_detail, 0.05, None, false);
@@ -360,7 +360,7 @@ mod tests {
             format_server_timing_with_desc("ferry-edge", &st_with_detail, 0.05, None, true);
         assert_eq!(
             st_lvl2,
-            "ferry-edge.route_match;dur=0.02;desc=\"health -> health_ok\", ferry-edge.total;dur=0.05"
+            "ferry-edge.route_match;dur=0.02;desc=\"ping -> ping\", ferry-edge.total;dur=0.05"
         );
 
         // Level 3 compact match chain + DNS IPs
@@ -372,7 +372,7 @@ mod tests {
                 reason: "condition_false".into(),
             },
             MatchStepRecord {
-                rule: "health".into(),
+                rule: "ping".into(),
                 priority: 50,
                 outcome: "matched".into(),
                 reason: "path_exact=/ping".into(),
@@ -381,7 +381,7 @@ mod tests {
         let dns = vec!["1.1.1.1".to_string()];
         assert_eq!(
             format_match_steps_compact(&steps, Some(&dns)),
-            "canary:skipped(condition_false) -> health:matched | dns=[1.1.1.1]"
+            "canary:skipped(condition_false) -> ping:matched | dns=[1.1.1.1]"
         );
     }
 }

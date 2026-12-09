@@ -161,7 +161,7 @@ status = 404
 content_type = "application/json; charset=utf-8"
 body = '{"error":"not found"}'
 
-[ingress.upstreams.health_ok]
+[ingress.upstreams.ping]
 type = "direct_response"
 status = 200
 content_type = "text/plain; charset=utf-8"
@@ -198,12 +198,12 @@ targets = [
   { addr = "127.0.0.1:18083", weight = 10 },
 ]
 
-[ingress.routes.health]
+[ingress.routes.ping]
 listener = "http_8080"
 path_exact = "/ping"
 priority = 100
 plugins = ["std_headers"]
-upstream = "health_ok"
+upstream = "ping"
 
 [ingress.routes.commerce_api_eu_gdpr]
 listener = "http_8080"

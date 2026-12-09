@@ -4,7 +4,7 @@ name = "mock-upstream-sh"
 [ingress.listeners.http]
 addr = "0.0.0.0:8080"
 
-[ingress.upstreams.ping_ok]
+[ingress.upstreams.ping]
 type = "direct_response"
 status = 200
 content_type = "text/plain; charset=utf-8"
@@ -24,7 +24,7 @@ response_set = { "X-Mock-Upstream" = "upstream-sh", "X-Mock-Path" = "$path" }
 listener = "http"
 path_exact = "/ping"
 priority = 100
-upstream = "ping_ok"
+upstream = "ping"
 
 [ingress.routes.all]
 listener = "http"

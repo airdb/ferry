@@ -75,7 +75,7 @@ proxy_protocol = false
 hosts = ["api.example.com", "localhost", "127.0.0.1"]
 trusted_proxies = ["127.0.0.1/32", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
 
-[ingress.upstreams.health_ok]
+[ingress.upstreams.ping]
 type = "direct_response"
 status = 200
 content_type = "text/plain; charset=utf-8"
@@ -117,12 +117,12 @@ targets = [
   { addr = "upstream-shadow:8080", weight = 10 },
 ]
 
-[ingress.routes.health]
+[ingress.routes.ping]
 listener = "http_8080"
 path_exact = "/ping"
 priority = 100
 plugins = ["std_headers"]
-upstream = "health_ok"
+upstream = "ping"
 
 [ingress.routes.canary_api]
 listener = "http_8080"

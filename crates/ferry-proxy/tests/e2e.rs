@@ -1186,7 +1186,7 @@ addr = "{proxy_addr}"
 [tenants.commerce]
 hosts = ["api.example.com"]
 
-[upstreams.health_ok]
+[upstreams.ping]
 type = "direct_response"
 status = 200
 body = "pong\n"
@@ -1197,15 +1197,15 @@ tenant = "commerce"
 hosts = ["api.example.com"]
 path_prefix = "/v1/orders"
 priority = 100
-upstream = "health_ok"
+upstream = "ping"
 
-[routes.health]
+[routes.ping]
 listener = "http"
 tenant = "commerce"
 hosts = ["api.example.com"]
 path_exact = "/ping"
 priority = 50
-upstream = "health_ok"
+upstream = "ping"
 "#
     );
 
@@ -1242,7 +1242,7 @@ upstream = "health_ok"
         .unwrap()
         .to_str()
         .unwrap()
-        .contains("next-hop=\"direct:health_ok\""));
+        .contains("next-hop=\"direct:ping\""));
     assert!(!h1
         .get("server-timing")
         .unwrap()
@@ -1279,7 +1279,7 @@ upstream = "health_ok"
     assert!(h3.contains_key("x-ferry-diag-client"));
     let m3 = h3.get("x-ferry-diag-match").unwrap().to_str().unwrap();
     assert!(
-        m3.contains("orders_only:skipped") && m3.contains("health:matched"),
+        m3.contains("orders_only:skipped") && m3.contains("ping:matched"),
         "got: {m3}"
     );
 
