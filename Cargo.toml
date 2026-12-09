@@ -87,3 +87,9 @@ ferry-plugin = { path = "crates/ferry-plugin" }
 ferry-transport = { path = "crates/ferry-transport" }
 ferry-egress = { path = "crates/ferry-egress" }
 ferry-proxy = { path = "crates/ferry-proxy" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"
