@@ -16,7 +16,7 @@
 
 - **Ingress / Egress 双域严格对称**：
   - **入站域 (`ferry-ingress` -> `ferry-upstream`)**：专注公网/内网流量接入、多租户隔离、Rustls SNI 与 `ssl_reject_handshake` 防探测、WebSocket (`101 Switching Protocols`) 双向升级、BFE 风格两级 GSLB / `BLACKHOLE` 过载抛流、L1/L2 多级缓存与 Singleflight 回源合并、零延迟流量镜像与 Shadow Diff (`ferry-mirror`)。
-  - **出站域 (`ferry-egress` -> `ferry-escaper`)**：专注 AI Agent / 微服务安全出网治理、`HTTP CONNECT` 隧道与明文 HTTP 转发、域名/IPv4/IPv6 白名单、Anti-SSRF 私网与云元数据（`169.254.169.254` / `fd00:ec2::254`）阻断、以及多级 `ProxyChain` 级联代理。
+  - **出站域 (`ferry-egress` -> `ferry-escaper`)**：专注工作站与 AI Agent / 微服务安全出网治理、`HTTP CONNECT` 隧道与明文 HTTP 转发、**按域名可选的 Selective HTTPS MITM 解密与 AI Prompt DLP 原位脱敏**（内置 Apple `*.icloud.com`/`*.apple.com` 等证书固定服务三道硬豁免护栏与 AI SSE 零缓冲流式透传）、域名/IPv4/IPv6 白名单、Anti-SSRF 私网与云元数据（`169.254.169.254` / `fd00:ec2::254`）阻断、以及多级 `ProxyChain` 级联代理。
 - **AI Agent Gateway (`AGW`) 原生数据安全与模型治理**：
   - **Prompt / 敏感数据出境 DLP 防泄漏（联动 `ferry-audit`）**：支持 `block`、`mask`（原位替换为 `[REDACTED:OPENAI_KEY]` / `[REDACTED:CREDIT_CARD]` 等后安全放行）与 `audit_only`（战时自动提级为 `block`），内置 OpenAI/Anthropic/GitHub/AWS/PEM 私钥、Luhn 校验银行卡、ISO 7064 Mod 11-2 校验二代身份证及 Prompt 注入检测，所有命中实时记入 `ferry-audit` SHA-256 防篡改哈希链。
   - **Token 级配额限流（TPM / RPM）与多模型自动 Failover**：内置零依赖 BPE Token 估算 + 响应 `usage.total_tokens` 真实消耗差额回冲对账（`llm_quota`），搭配 `lb = "priority_failover"` 按优先级自动在 `429` / `503` / 超时时切换至备用模型集群并原位重写 JSON `"model"`、`Host` 与 `Authorization` 头。
@@ -80,7 +80,7 @@ flowchart LR
 | `crates/ferry-upstream` | 入站上游池（BFE 两级 `GSLB -> SubCluster`、`BLACKHOLE` 抛流、`SWRR`/`WLC`/`ConsistentHash`、主动健康检查） |
 | `crates/ferry-ingress` | 入站 HTTP/1.1、HTTP/2、TLS 与 WebSocket `101 Upgrade` 流量调度器及路由仿真器 |
 | `crates/ferry-escaper` | 出站逃逸器（Anti-SSRF DNS 校验、`Direct` 源地址绑定、多跳 `ProxyChain` 级联 `CONNECT` 透传） |
-| `crates/ferry-egress` | 出站 `HTTP CONNECT` 隧道与明文 HTTP 正向代理服务器及策略仿真器 |
+| `crates/ferry-egress` | 出站 `HTTP CONNECT` 隧道、明文 HTTP 正向代理、按域名 Selective HTTPS MITM + AI Prompt DLP（含 Apple 证书固定三道豁免护栏）及策略仿真器 |
 | `crates/ferry-proxy` | 双域运行时编排器 `FerryEngine`、内嵌三视图 Admin Dashboard 与四角色 RBAC 网关 |
 
 ---
