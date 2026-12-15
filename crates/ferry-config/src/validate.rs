@@ -302,12 +302,102 @@ pub fn validate_config(cfg: &FerryConfig) -> Result<(), ProxyError> {
         }
     }
 
+    // Validate Ingress certificates & Keyless SSL configuration (RFC 22)
+    if let Some(kcfg) = &cfg.keyless {
+        if kcfg.endpoints.is_empty() {
+            return Err(ProxyError::Config(
+                "ingress.keyless.endpoints cannot be empty".into(),
+            ));
+        }
+        if kcfg.client_cert_path.is_some() != kcfg.client_key_path.is_some() {
+            return Err(ProxyError::Config(
+                "ingress.keyless mTLS requires both client_cert_path and client_key_path".into(),
+            ));
+        }
+        if kcfg.timeout_ms == 0 {
+            return Err(ProxyError::Config(
+                "ingress.keyless.timeout_ms must be >= 1".into(),
+            ));
+        }
+        if kcfg.max_concurrent_handshakes == 0 {
+            return Err(ProxyError::Config(
+                "ingress.keyless.max_concurrent_handshakes must be >= 1".into(),
+            ));
+        }
+    }
+    for (cname, ccfg) in &cfg.certificates {
+        if ccfg.cert_path.trim().is_empty() {
+            return Err(ProxyError::Config(format!(
+                "certificate '{cname}' cert_path cannot be empty"
+            )));
+        }
+        if ccfg.keyless {
+            if cfg.keyless.is_none() {
+                return Err(ProxyError::Config(format!(
+                    "certificate '{cname}' has keyless = true but [ingress.keyless] is not configured"
+                )));
+            }
+            if !ccfg.key_path.trim().is_empty() {
+                return Err(ProxyError::Config(format!(
+                    "certificate '{cname}' has keyless = true and must not set key_path (zero private key on edge)"
+                )));
+            }
+        } else if ccfg.key_path.trim().is_empty() {
+            return Err(ProxyError::Config(format!(
+                "certificate '{cname}' requires key_path unless keyless = true"
+            )));
+        }
+    }
+
     // Validate Egress domain
     if cfg.egress.mitm.enabled {
-        if !cfg.tls.auto_mode.trim().eq_ignore_ascii_case("local_ca") {
+        let ca_cfg = &cfg.egress.mitm.cert_agent;
+        let agent_mode = ca_cfg.mode.trim().to_ascii_lowercase();
+        match agent_mode.as_str() {
+            "in_process" => {
+                if !cfg.tls.auto_mode.trim().eq_ignore_ascii_case("local_ca") {
+                    return Err(ProxyError::Config(format!(
+                        "egress.mitm.enabled = true with cert_agent.mode = \"in_process\" requires [tls] auto_mode = \"local_ca\" (found '{}')",
+                        cfg.tls.auto_mode
+                    )));
+                }
+            }
+            "remote" => {
+                if ca_cfg.endpoints.is_empty() {
+                    return Err(ProxyError::Config(
+                        "egress.mitm.cert_agent.mode = \"remote\" requires non-empty endpoints"
+                            .into(),
+                    ));
+                }
+                let transport = ca_cfg.transport.trim().to_ascii_lowercase();
+                if !matches!(transport.as_str(), "uds" | "mtls" | "tcp") {
+                    return Err(ProxyError::Config(format!(
+                        "egress.mitm.cert_agent.transport unsupported value '{transport}' (expected uds|mtls|tcp)"
+                    )));
+                }
+                if transport == "mtls"
+                    && (ca_cfg.ca_cert_path.is_none()
+                        || ca_cfg.client_cert_path.is_none()
+                        || ca_cfg.client_key_path.is_none())
+                {
+                    return Err(ProxyError::Config(
+                        "egress.mitm.cert_agent transport = \"mtls\" requires ca_cert_path, client_cert_path, and client_key_path".into(),
+                    ));
+                }
+            }
+            other => {
+                return Err(ProxyError::Config(format!(
+                    "egress.mitm.cert_agent.mode unsupported value '{other}' (expected in_process|remote)"
+                )));
+            }
+        }
+        if !matches!(
+            ca_cfg.on_error.trim().to_ascii_lowercase().as_str(),
+            "fail_closed" | "passthrough"
+        ) {
             return Err(ProxyError::Config(format!(
-                "egress.mitm.enabled = true requires [tls] auto_mode = \"local_ca\" (found '{}')",
-                cfg.tls.auto_mode
+                "egress.mitm.cert_agent.on_error unsupported value '{}' (expected fail_closed|passthrough)",
+                ca_cfg.on_error
             )));
         }
         if cfg.egress.mitm.handshake_timeout_secs == 0 {
@@ -835,6 +925,76 @@ require_auth = true
 addr = "127.0.0.1:8080"
 "#;
         let cfg_ok: FerryConfig = toml::from_str(valid_rbac).unwrap();
+        validate_config(&cfg_ok).unwrap();
+    }
+
+    #[test]
+    fn test_fcgen_and_keyless_config_validation() {
+        // 1. Remote fcgen over UDS works even with auto_mode = "off"
+        let valid_remote_fcgen = r#"
+[tls]
+auto_mode = "off"
+
+[egress.mitm]
+enabled = true
+mitm_domains = ["api.openai.com"]
+
+[egress.mitm.cert_agent]
+mode = "remote"
+transport = "uds"
+endpoints = ["unix:///run/ferry/fcgen.sock"]
+
+[egress.listeners.proxy_3128]
+addr = "127.0.0.1:3128"
+
+[egress.escapers.direct]
+type = "direct"
+"#;
+        let cfg: FerryConfig = toml::from_str(valid_remote_fcgen).unwrap();
+        validate_config(&cfg).unwrap();
+
+        // 2. Remote fcgen with transport = "mtls" missing certs must fail
+        let bad_mtls_fcgen = valid_remote_fcgen.replace("transport = \"uds\"", "transport = \"mtls\"");
+        let bad_cfg: FerryConfig = toml::from_str(&bad_mtls_fcgen).unwrap();
+        assert!(validate_config(&bad_cfg).is_err());
+
+        // 3. Keyless certificate without [ingress.keyless] must fail
+        let bad_keyless_missing = r#"
+[listeners.https]
+addr = "127.0.0.1:8443"
+tls = true
+
+[certificates.bank]
+domains = ["api.bank.local"]
+cert_path = "/etc/ferry/bank.crt"
+keyless = true
+"#;
+        let cfg_missing: FerryConfig = toml::from_str(bad_keyless_missing).unwrap();
+        assert!(validate_config(&cfg_missing).is_err());
+
+        // 4. Keyless certificate with non-empty key_path must fail (zero private key on edge)
+        let bad_keyless_with_key = r#"
+[ingress.listeners.https]
+addr = "127.0.0.1:8443"
+tls = true
+
+[ingress.keyless]
+endpoints = ["127.0.0.1:9445"]
+
+[ingress.certificates.bank]
+domains = ["api.bank.local"]
+cert_path = "/etc/ferry/bank.crt"
+key_path = "/etc/ferry/bank.key"
+keyless = true
+"#;
+        let mut cfg_key: FerryConfig = toml::from_str(bad_keyless_with_key).unwrap();
+        cfg_key.normalize();
+        assert!(validate_config(&cfg_key).is_err());
+
+        // 5. Valid Keyless configuration passes
+        let valid_keyless = bad_keyless_with_key.replace("key_path = \"/etc/ferry/bank.key\"\n", "");
+        let mut cfg_ok: FerryConfig = toml::from_str(&valid_keyless).unwrap();
+        cfg_ok.normalize();
         validate_config(&cfg_ok).unwrap();
     }
 }

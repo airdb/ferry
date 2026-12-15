@@ -241,37 +241,66 @@ async fn test_keyless_ssl_e2e_tls13_handshake_and_anti_oracle() {
     let edge_acceptor =
         build_tls_acceptor_with_keyless(&listener_cfg, &certs, None, Some(&keyless_cfg)).unwrap();
 
-    // 5. Perform a real end-to-end TLS 1.3 handshake against the Edge POP!
+    // 5. Perform two sequential real end-to-end TLS 1.3 handshakes against the Edge POP
+    //    to verify both Keyless signing AND persistent connection pooling!
     let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let edge_addr = edge_listener.local_addr().unwrap();
     let edge_task = tokio::spawn(async move {
-        let (tcp, _) = edge_listener.accept().await.unwrap();
-        let mut tls = edge_acceptor.accept(tcp).await.unwrap();
-        let mut buf = [0u8; 4];
-        tls.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf, b"PING");
-        tls.write_all(b"PONG").await.unwrap();
-        tls.flush().await.unwrap();
+        for _ in 0..2 {
+            let (tcp, _) = edge_listener.accept().await.unwrap();
+            let mut tls = edge_acceptor.accept(tcp).await.unwrap();
+            let mut buf = [0u8; 4];
+            tls.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"PING");
+            tls.write_all(b"PONG").await.unwrap();
+            tls.flush().await.unwrap();
+        }
     });
 
-    let client_tls = UpstreamTlsConnector::build(&UpstreamTlsSpec {
-        ca_path: Some(ca_crt_path.to_str().unwrap().to_string()),
-        insecure_skip_verify: false,
-        sni_override: Some("api.bank.local".into()),
-        client_cert_path: None,
-        client_key_path: None,
-    })
-    .unwrap();
-    let tcp = tokio::net::TcpStream::connect(edge_addr).await.unwrap();
-    let mut tls_client = client_tls
-        .connect_stream(tcp, Some("api.bank.local"), &edge_addr.to_string())
+    for _ in 0..2 {
+        let client_tls = UpstreamTlsConnector::build(&UpstreamTlsSpec {
+            ca_path: Some(ca_crt_path.to_str().unwrap().to_string()),
+            insecure_skip_verify: false,
+            sni_override: Some("api.bank.local".into()),
+            client_cert_path: None,
+            client_key_path: None,
+        })
+        .unwrap();
+        let tcp = tokio::net::TcpStream::connect(edge_addr).await.unwrap();
+        let mut tls_client = client_tls
+            .connect_stream(tcp, Some("api.bank.local"), &edge_addr.to_string())
+            .await
+            .unwrap();
+        tls_client.write_all(b"PING").await.unwrap();
+        tls_client.flush().await.unwrap();
+        let mut resp = [0u8; 4];
+        tls_client.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"PONG");
+    }
+
+    // Verify KeylessClient persistent connection pool reused connections directly
+    let direct_client = ferry_tls::KeylessClient::from_config(&keyless_cfg).unwrap();
+    let _ = direct_client
+        .sign_remote(
+            "bank-prod-ecdsa",
+            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+            &valid_tls13_msg,
+        )
         .await
         .unwrap();
-    tls_client.write_all(b"PING").await.unwrap();
-    tls_client.flush().await.unwrap();
-    let mut resp = [0u8; 4];
-    tls_client.read_exact(&mut resp).await.unwrap();
-    assert_eq!(&resp, b"PONG");
+    let _ = direct_client
+        .sign_remote(
+            "bank-prod-ecdsa",
+            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+            &valid_tls13_msg,
+        )
+        .await
+        .unwrap();
+    assert!(
+        direct_client.pool_reused_count() >= 1,
+        "expected KeylessClient persistent pool reuse >= 1, got {}",
+        direct_client.pool_reused_count()
+    );
 
     edge_task.await.unwrap();
     keyless_task.abort();

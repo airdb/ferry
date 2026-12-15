@@ -63,7 +63,7 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Build release binaries (ferry, ferry-ctl, ferry-fw)
+      - name: Build release binaries (ferry, ferry-ctl, ferry-fw, ferry-fcgen, ferry-keyless)
         run: cargo build --release --locked --bins --target ${{ matrix.target }}
 
       - name: Package release archive
@@ -75,6 +75,8 @@ jobs:
           cp "target/${TARGET}/release/ferry" "dist/${PKG}/"
           cp "target/${TARGET}/release/ferry-ctl" "dist/${PKG}/"
           cp "target/${TARGET}/release/ferry-fw" "dist/${PKG}/"
+          cp "target/${TARGET}/release/ferry-fcgen" "dist/${PKG}/"
+          cp "target/${TARGET}/release/ferry-keyless" "dist/${PKG}/"
           cp README.md LICENSE "dist/${PKG}/"
           cp examples/ferry.toml "dist/${PKG}/examples/"
           cp deploy/ferry.docker.toml "dist/${PKG}/deploy/"

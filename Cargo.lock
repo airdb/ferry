@@ -457,6 +457,7 @@ dependencies = [
  "ferry-tls",
  "ferry-trace",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

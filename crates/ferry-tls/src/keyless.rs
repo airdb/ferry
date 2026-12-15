@@ -8,6 +8,7 @@ use crate::connector::{UpstreamTlsConnector, UpstreamTlsSpec};
 use crate::fake_cert_gen::{read_framed_json, write_framed_json};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use dashmap::DashMap;
 use ferry_config::IngressKeylessConfig;
 use ferry_core::ProxyError;
 use rustls::crypto::ring::sign::any_supported_type;
@@ -78,14 +79,68 @@ pub fn str_to_scheme(s: &str) -> Option<SignatureScheme> {
     }
 }
 
-/// Edge-side remote client communicating with `bin/ferry-keyless` over mTLS TCP or UDS.
+const MAX_IDLE_CONNS_PER_ENDPOINT: usize = 16;
+
+enum KeylessStream {
+    #[cfg(unix)]
+    Unix(tokio::net::UnixStream),
+    Tcp(TcpStream),
+    Tls(tokio_rustls::client::TlsStream<TcpStream>),
+}
+
+impl std::fmt::Debug for KeylessStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(_) => write!(f, "KeylessStream::Unix"),
+            Self::Tcp(_) => write!(f, "KeylessStream::Tcp"),
+            Self::Tls(_) => write!(f, "KeylessStream::Tls"),
+        }
+    }
+}
+
+impl KeylessStream {
+    async fn exchange(&mut self, req: &KeylessSignRequest) -> Result<KeylessSignResponse, String> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => {
+                write_framed_json(s, req)
+                    .await
+                    .map_err(|e| format!("UDS write failed: {e}"))?;
+                read_framed_json(s)
+                    .await
+                    .map_err(|e| format!("UDS read failed: {e}"))
+            }
+            Self::Tcp(s) => {
+                write_framed_json(s, req)
+                    .await
+                    .map_err(|e| format!("TCP write failed: {e}"))?;
+                read_framed_json(s)
+                    .await
+                    .map_err(|e| format!("TCP read failed: {e}"))
+            }
+            Self::Tls(s) => {
+                write_framed_json(s, req)
+                    .await
+                    .map_err(|e| format!("mTLS write failed: {e}"))?;
+                read_framed_json(s)
+                    .await
+                    .map_err(|e| format!("mTLS read failed: {e}"))
+            }
+        }
+    }
+}
+
+/// Edge-side remote client communicating with `bin/ferry-keyless` over pooled mTLS TCP or UDS connections.
 #[derive(Debug)]
 pub struct KeylessClient {
     endpoints: Vec<String>,
     tls_connector: Option<UpstreamTlsConnector>,
     timeout: Duration,
     handshake_sem: Arc<Semaphore>,
+    pool: DashMap<String, Vec<KeylessStream>>,
     rr_cursor: AtomicUsize,
+    pool_reused: AtomicU64,
     sign_ok: AtomicU64,
     sign_timeout: AtomicU64,
     sign_denied: AtomicU64,
@@ -126,7 +181,9 @@ impl KeylessClient {
             tls_connector,
             timeout: Duration::from_millis(cfg.timeout_ms.max(50)),
             handshake_sem: Arc::new(Semaphore::new(cfg.max_concurrent_handshakes.max(1))),
+            pool: DashMap::new(),
             rr_cursor: AtomicUsize::new(0),
+            pool_reused: AtomicU64::new(0),
             sign_ok: AtomicU64::new(0),
             sign_timeout: AtomicU64::new(0),
             sign_denied: AtomicU64::new(0),
@@ -135,25 +192,31 @@ impl KeylessClient {
         }))
     }
 
-    async fn call_endpoint(
-        &self,
-        endpoint: &str,
-        req: &KeylessSignRequest,
-    ) -> Result<KeylessSignResponse, String> {
+    pub fn pool_reused_count(&self) -> u64 {
+        self.pool_reused.load(Ordering::Relaxed)
+    }
+
+    fn pop_idle(&self, endpoint: &str) -> Option<KeylessStream> {
+        let mut entry = self.pool.get_mut(endpoint)?;
+        entry.pop()
+    }
+
+    fn return_idle(&self, endpoint: &str, stream: KeylessStream) {
+        let mut entry = self.pool.entry(endpoint.to_string()).or_default();
+        if entry.len() < MAX_IDLE_CONNS_PER_ENDPOINT {
+            entry.push(stream);
+        }
+    }
+
+    async fn dial_endpoint(&self, endpoint: &str) -> Result<KeylessStream, String> {
         let ep = endpoint.trim();
         if let Some(uds_path) = ep.strip_prefix("unix://") {
             #[cfg(unix)]
             {
-                let mut stream = tokio::net::UnixStream::connect(uds_path)
+                let stream = tokio::net::UnixStream::connect(uds_path)
                     .await
                     .map_err(|e| format!("UDS connect '{uds_path}' failed: {e}"))?;
-                write_framed_json(&mut stream, req)
-                    .await
-                    .map_err(|e| format!("UDS write failed: {e}"))?;
-                let resp: KeylessSignResponse = read_framed_json(&mut stream)
-                    .await
-                    .map_err(|e| format!("UDS read failed: {e}"))?;
-                return Ok(resp);
+                return Ok(KeylessStream::Unix(stream));
             }
             #[cfg(not(unix))]
             {
@@ -179,27 +242,35 @@ impl KeylessClient {
                 .map(|(h, _)| h)
                 .unwrap_or(addr)
                 .trim_matches(|c| c == '[' || c == ']');
-            let mut tls_stream = tls
+            let tls_stream = tls
                 .connect_stream(tcp, Some(host_only), addr)
                 .await
                 .map_err(|e| format!("mTLS connect '{addr}' failed: {e}"))?;
-            write_framed_json(&mut tls_stream, req)
-                .await
-                .map_err(|e| format!("mTLS write failed: {e}"))?;
-            let resp: KeylessSignResponse = read_framed_json(&mut tls_stream)
-                .await
-                .map_err(|e| format!("mTLS read failed: {e}"))?;
-            Ok(resp)
+            Ok(KeylessStream::Tls(tls_stream))
         } else {
-            let mut tcp = tcp;
-            write_framed_json(&mut tcp, req)
-                .await
-                .map_err(|e| format!("TCP write failed: {e}"))?;
-            let resp: KeylessSignResponse = read_framed_json(&mut tcp)
-                .await
-                .map_err(|e| format!("TCP read failed: {e}"))?;
-            Ok(resp)
+            Ok(KeylessStream::Tcp(tcp))
         }
+    }
+
+    async fn call_endpoint(
+        &self,
+        endpoint: &str,
+        req: &KeylessSignRequest,
+    ) -> Result<KeylessSignResponse, String> {
+        // Fast path: reuse an idle persistent connection (saves 2-3 RTTs of TCP+mTLS handshake).
+        if let Some(mut pooled) = self.pop_idle(endpoint) {
+            if let Ok(resp) = pooled.exchange(req).await {
+                self.pool_reused.fetch_add(1, Ordering::Relaxed);
+                self.return_idle(endpoint, pooled);
+                return Ok(resp);
+            }
+            // Stale connection closed by peer -> fall through and dial a fresh stream once.
+        }
+
+        let mut fresh = self.dial_endpoint(endpoint).await?;
+        let resp = fresh.exchange(req).await?;
+        self.return_idle(endpoint, fresh);
+        Ok(resp)
     }
 
     pub async fn sign_remote(
@@ -270,12 +341,16 @@ impl KeylessClient {
              ferry_ingress_keyless_sign_total{{result=\"timeout\"}} {}\n\
              ferry_ingress_keyless_sign_total{{result=\"denied\"}} {}\n\
              ferry_ingress_keyless_sign_total{{result=\"overloaded\"}} {}\n\
-             ferry_ingress_keyless_sign_total{{result=\"error\"}} {}\n",
+             ferry_ingress_keyless_sign_total{{result=\"error\"}} {}\n\
+             # HELP ferry_ingress_keyless_pool_reused_total Keyless SSL pooled connection reuses\n\
+             # TYPE ferry_ingress_keyless_pool_reused_total counter\n\
+             ferry_ingress_keyless_pool_reused_total {}\n",
             self.sign_ok.load(Ordering::Relaxed),
             self.sign_timeout.load(Ordering::Relaxed),
             self.sign_denied.load(Ordering::Relaxed),
             self.sign_overloaded.load(Ordering::Relaxed),
             self.sign_error.load(Ordering::Relaxed),
+            self.pool_reused.load(Ordering::Relaxed),
         )
     }
 }

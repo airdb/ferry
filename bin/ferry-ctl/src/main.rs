@@ -192,6 +192,46 @@ enum CertCommands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Probe a standalone `ferry-fcgen` daemon (UDS or mTLS/TCP) by minting a test leaf certificate
+    TestFcgen {
+        /// Remote `ferry-fcgen` endpoint (e.g. `unix:///run/ferry/fcgen.sock` or `127.0.0.1:9443`)
+        #[arg(long)]
+        endpoint: String,
+        /// Target SNI hostname to request a fake leaf certificate for
+        #[arg(long, default_value = "api.openai.com")]
+        host: String,
+        /// Transport mode: `uds` | `mtls` | `tcp` (auto-inferred if endpoint starts with `unix://`)
+        #[arg(long)]
+        transport: Option<String>,
+        #[arg(long)]
+        ca_cert: Option<String>,
+        #[arg(long)]
+        client_cert: Option<String>,
+        #[arg(long)]
+        client_key: Option<String>,
+        #[arg(long, default_value_t = 2000)]
+        timeout_ms: u64,
+    },
+    /// Probe a standalone `ferry-keyless` daemon (mTLS/TCP or UDS) with a TLS 1.3 CertificateVerify test digest
+    TestKeyless {
+        /// Remote `ferry-keyless` endpoint (e.g. `127.0.0.1:9445` or `unix:///run/ferry/keyless.sock`)
+        #[arg(long)]
+        endpoint: String,
+        /// Registered `key_id` on `ferry-keyless`
+        #[arg(long)]
+        key_id: String,
+        /// Signature scheme to test (default `ecdsa_nistp256_sha256`)
+        #[arg(long, default_value = "ecdsa_nistp256_sha256")]
+        scheme: String,
+        #[arg(long)]
+        ca_cert: Option<String>,
+        #[arg(long)]
+        client_cert: Option<String>,
+        #[arg(long)]
+        client_key: Option<String>,
+        #[arg(long, default_value_t = 2000)]
+        timeout_ms: u64,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1592,6 +1632,84 @@ fn run_cert_cli(action: CertCommands) -> Result<()> {
             );
             println!("SANs         : {:?}", meta.sans);
             println!("SHA-256      : {}", meta.fingerprint_sha256);
+        }
+        CertCommands::TestFcgen {
+            endpoint,
+            host,
+            transport,
+            ca_cert,
+            client_cert,
+            client_key,
+            timeout_ms,
+        } => {
+            let eff_transport = transport.unwrap_or_else(|| {
+                if endpoint.starts_with("unix://") {
+                    "uds".into()
+                } else if ca_cert.is_some() || client_cert.is_some() {
+                    "mtls".into()
+                } else {
+                    "tcp".into()
+                }
+            });
+            let cfg = ferry_config::EgressCertAgentConfig {
+                mode: "remote".into(),
+                transport: eff_transport.clone(),
+                endpoints: vec![endpoint.clone()],
+                ca_cert_path: ca_cert,
+                client_cert_path: client_cert,
+                client_key_path: client_key,
+                timeout_ms,
+                ..Default::default()
+            };
+            let agent = ferry_tls::CertAgent::from_config(&cfg, None)?;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let t0 = std::time::Instant::now();
+            let ck = rt.block_on(agent.fetch(&host))?;
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            println!("ferry-fcgen probe OK:");
+            println!("  Endpoint     : {endpoint} (transport={eff_transport})");
+            println!("  Requested SNI: {host}");
+            println!("  Chain Length : {} cert(s)", ck.cert.len());
+            println!("  Latency      : {elapsed_ms:.2} ms");
+        }
+        CertCommands::TestKeyless {
+            endpoint,
+            key_id,
+            scheme,
+            ca_cert,
+            client_cert,
+            client_key,
+            timeout_ms,
+        } => {
+            let parsed_scheme = ferry_tls::str_to_scheme(&scheme)
+                .ok_or_else(|| anyhow::anyhow!("unsupported signature scheme '{scheme}'"))?;
+            let cfg = ferry_config::IngressKeylessConfig {
+                endpoints: vec![endpoint.clone()],
+                ca_cert_path: ca_cert,
+                client_cert_path: client_cert,
+                client_key_path: client_key,
+                timeout_ms,
+                max_concurrent_handshakes: 4,
+            };
+            let client = ferry_tls::KeylessClient::from_config(&cfg)?;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let mut probe_msg = ferry_tls::TLS13_SERVER_CERT_VERIFY_PREFIX.to_vec();
+            probe_msg.extend_from_slice(&[0x42; 32]);
+            let t0 = std::time::Instant::now();
+            let sig = rt
+                .block_on(client.sign_remote(&key_id, parsed_scheme, &probe_msg))
+                .map_err(|e| anyhow::anyhow!("ferry-keyless sign failed: {e}"))?;
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            println!("ferry-keyless probe OK:");
+            println!("  Endpoint     : {endpoint}");
+            println!("  Key ID       : {key_id}");
+            println!("  Scheme       : {scheme}");
+            println!("  Signature    : {} bytes", sig.len());
+            println!("  Latency      : {elapsed_ms:.2} ms");
         }
     }
     Ok(())

@@ -13,3 +13,4 @@ ferry-proxy.workspace = true
 ferry-tls.workspace = true
 ferry-trace.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
