@@ -29,7 +29,9 @@ use ferry_core::{
 use ferry_escaper::{ConnectTraceMeta, EgressEscaper};
 use ferry_fingerprint::{evaluate_client_fingerprint, peek_tls_client_hello, TlsFingerprint};
 use ferry_router::DomainMatcher;
-use ferry_tls::{build_mitm_tls_acceptor, AutoTlsRuntime, UpstreamTlsConnector, UpstreamTlsSpec};
+use ferry_tls::{
+    build_mitm_tls_acceptor_for_cert, CertAgent, UpstreamTlsConnector, UpstreamTlsSpec,
+};
 use ferry_trace::{MatchStepRecord, RequestTimeline, StageOutcome, TraceContext};
 use http::{header, HeaderMap, HeaderName, Request, Response, StatusCode, Uri, Version};
 use http_body_util::{BodyExt, Full};
@@ -185,7 +187,7 @@ pub(crate) struct MitmTunnelContext {
     pub outer_resp_headers: HeaderMap,
     pub policy: Arc<CompiledEgressPolicy>,
     pub snap: Arc<CompiledEgressSnapshot>,
-    pub auto_tls: Arc<AutoTlsRuntime>,
+    pub cert_agent: Arc<CertAgent>,
     pub upstream_tls: UpstreamTlsConnector,
 }
 
@@ -394,8 +396,62 @@ pub(crate) async fn serve_selective_mitm_io<C, U>(
             .unwrap_or_else(|| mctx.dst_host.clone())
     };
 
-    let acceptor = build_mitm_tls_acceptor(Arc::clone(&mctx.auto_tls), effective_sni.clone());
     let hs_t0 = mctx.outer_tstate.timeline.begin();
+    let leaf_cert = match mctx.cert_agent.fetch(&effective_sni).await {
+        Ok(ck) => ck,
+        Err(cert_err) => {
+            if mctx.cert_agent.passthrough_on_error() {
+                mctx.outer_ctx.add_tag("mitm:cert_err_passthrough");
+                mctx.outer_tstate.mitm_decrypted = false;
+                let rcfg = srv.conn_mgr.relay_config();
+                let hard_stop = srv.conn_mgr.drain().subscribe_hard_stop();
+                let outcome = relay_bidirectional_managed(
+                    &mut prefixed_client,
+                    &mut up_io,
+                    &tracked,
+                    &rcfg,
+                    hard_stop,
+                )
+                .await;
+                mctx.outer_tstate.close_reason = Some(outcome.close_reason.to_string());
+                srv.record_trace_snapshot(
+                    &mctx.outer_ctx,
+                    &mctx.outer_tstate,
+                    200,
+                    "OK",
+                    None,
+                    &mctx.outer_resp_headers,
+                );
+                srv.finish_policy_logging(&mctx.policy, &mctx.outer_ctx, None)
+                    .await;
+                return;
+            }
+            let rcode = cert_err.reason_code();
+            let err_msg = cert_err.to_string();
+            mctx.outer_tstate.mitm_decrypted = true;
+            mctx.outer_tstate.close_reason = Some(err_msg.clone());
+            mctx.outer_tstate.timeline.end_stage(
+                "mitm_cert_fetch",
+                hs_t0,
+                StageOutcome::Error,
+                Some(err_msg.clone()),
+            );
+            mctx.outer_ctx.response_status = Some(StatusCode::BAD_GATEWAY);
+            srv.record_trace_snapshot(
+                &mctx.outer_ctx,
+                &mctx.outer_tstate,
+                502,
+                rcode,
+                Some(&err_msg),
+                &mctx.outer_resp_headers,
+            );
+            srv.finish_policy_logging(&mctx.policy, &mctx.outer_ctx, Some(rcode))
+                .await;
+            return;
+        }
+    };
+
+    let acceptor = build_mitm_tls_acceptor_for_cert(leaf_cert);
     let hs_pair = tokio::time::timeout(hs_timeout, async {
         let client_fut = async {
             acceptor
@@ -1323,6 +1379,7 @@ mod tests {
             upstream_ca_path: None,
             upstream_insecure_skip_verify: true,
             handshake_timeout_secs: 10,
+            cert_agent: Default::default(),
         };
         let engine = CompiledEgressMitm::compile(&cfg).unwrap();
 
@@ -1431,7 +1488,7 @@ mod tests {
             outer_resp_headers: HeaderMap::new(),
             policy,
             snap: Arc::clone(snap),
-            auto_tls: snap.auto_tls.clone().expect("auto_tls active"),
+            cert_agent: snap.cert_agent.clone().expect("cert_agent active"),
             upstream_tls: snap
                 .mitm
                 .upstream_tls

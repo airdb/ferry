@@ -9,7 +9,7 @@ use ferry_expr::Condition;
 use ferry_mirror::{CompiledMirrorRule, MirrorFanout, MirrorRuleSpec, MirrorTarget};
 use ferry_plugin::{build_plugin_with_runtime, HttpPlugin};
 use ferry_router::{country_to_region, DomainMatcher, GeoResolver, MatchOutcome, TraceStep};
-use ferry_tls::AutoTlsRuntime;
+use ferry_tls::{AutoTlsRuntime, CertAgent};
 use ferry_trace::{XRayVerifier, DEFAULT_XRAY_CLOCK_SKEW_SECS};
 use http::HeaderMap;
 use serde::{Deserialize, Serialize};
@@ -97,6 +97,7 @@ pub struct CompiledEgressSnapshot {
     pub fingerprint_cfg: ferry_config::FingerprintConfig,
     pub mitm: Arc<CompiledEgressMitm>,
     pub auto_tls: Option<Arc<AutoTlsRuntime>>,
+    pub cert_agent: Option<Arc<CertAgent>>,
     pub geo_resolver: GeoResolver,
     pub listeners: BTreeMap<String, Arc<CompiledEgressListener>>,
     pub policies_by_listener: BTreeMap<String, Vec<Arc<CompiledEgressPolicy>>>,
@@ -125,9 +126,16 @@ impl CompiledEgressSnapshot {
         shared_auto_tls: Option<Arc<AutoTlsRuntime>>,
     ) -> Result<Self, ProxyError> {
         let mitm = Arc::new(CompiledEgressMitm::compile(&cfg.egress.mitm)?);
+        let is_remote_fcgen = cfg
+            .egress
+            .mitm
+            .cert_agent
+            .mode
+            .trim()
+            .eq_ignore_ascii_case("remote");
         let auto_tls = match shared_auto_tls {
             Some(rt) => Some(rt),
-            None if cfg.egress.mitm.enabled => {
+            None if cfg.egress.mitm.enabled && !is_remote_fcgen => {
                 let mut sans = cfg.tls.extra_sans.clone();
                 sans.extend(cfg.egress.mitm.mitm_domains.iter().cloned());
                 Some(AutoTlsRuntime::build(
@@ -138,6 +146,14 @@ impl CompiledEgressSnapshot {
                 )?)
             }
             None => None,
+        };
+        let cert_agent = if cfg.egress.mitm.enabled {
+            Some(CertAgent::from_config(
+                &cfg.egress.mitm.cert_agent,
+                auto_tls.clone(),
+            )?)
+        } else {
+            None
         };
         let resolved_hmac = match &cfg.trace.hmac_secret {
             Some(raw) => Some(resolve_secret(raw)?.into_bytes()),
@@ -350,6 +366,7 @@ impl CompiledEgressSnapshot {
             fingerprint_cfg: cfg.fingerprint.clone(),
             mitm,
             auto_tls,
+            cert_agent,
             geo_resolver,
             listeners,
             policies_by_listener,

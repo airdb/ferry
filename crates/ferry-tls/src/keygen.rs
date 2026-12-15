@@ -185,7 +185,7 @@ impl LocalRootCa {
         Self::generate(node_name)
     }
 
-    fn load_from_pem_files(
+    pub fn load_from_pem_files(
         node_name: &str,
         cert_path: &Path,
         key_path: &Path,
@@ -243,7 +243,17 @@ impl LocalRootCa {
 
     /// Issue a 365-day TLS server leaf certificate signed by this Local Root CA covering `raw_sans`.
     pub fn issue_leaf(&self, raw_sans: &[String]) -> Result<GeneratedCertBundle, ProxyError> {
-        mint_leaf_certificate(
+        self.issue_leaf_with_ttl(raw_sans, 365 * 24 * 3600, 3600)
+    }
+
+    /// Issue a TLS server leaf certificate with custom TTL (`ttl_secs`) and `not_before` skew (`not_before_skew_secs`).
+    pub fn issue_leaf_with_ttl(
+        &self,
+        raw_sans: &[String],
+        ttl_secs: u64,
+        not_before_skew_secs: u64,
+    ) -> Result<GeneratedCertBundle, ProxyError> {
+        mint_leaf_certificate_with_validity(
             raw_sans,
             None,
             OID_KP_SERVER_AUTH,
@@ -253,6 +263,8 @@ impl LocalRootCa {
                 &self.ski_20,
                 &self.cert_der,
             )),
+            ttl_secs,
+            not_before_skew_secs,
         )
     }
 
@@ -360,6 +372,24 @@ fn mint_leaf_certificate(
     eku_oid: &[u8],
     ca_signer: Option<(&EcdsaKeyPair, &[u8], &[u8; 20], &[u8])>,
 ) -> Result<GeneratedCertBundle, ProxyError> {
+    mint_leaf_certificate_with_validity(
+        raw_sans,
+        explicit_cn,
+        eku_oid,
+        ca_signer,
+        365 * 24 * 3600,
+        3600,
+    )
+}
+
+fn mint_leaf_certificate_with_validity(
+    raw_sans: &[String],
+    explicit_cn: Option<&str>,
+    eku_oid: &[u8],
+    ca_signer: Option<(&EcdsaKeyPair, &[u8], &[u8; 20], &[u8])>,
+    ttl_secs: u64,
+    not_before_skew_secs: u64,
+) -> Result<GeneratedCertBundle, ProxyError> {
     let sans = if explicit_cn.is_some() {
         raw_sans.to_vec()
     } else {
@@ -389,8 +419,9 @@ fn mint_leaf_certificate(
 
     let serial = random_serial(&rng)?;
     let now = Utc::now();
-    let not_before = now - ChronoDuration::hours(1);
-    let not_after = now + ChronoDuration::days(365);
+    let not_before = now - ChronoDuration::seconds(not_before_skew_secs.max(1) as i64);
+    let clamped_ttl = ttl_secs.clamp(60, 397 * 24 * 3600);
+    let not_after = now + ChronoDuration::seconds(clamped_ttl as i64);
 
     let mut ext_items = Vec::with_capacity(6);
     ext_items.push(encode_extension(

@@ -767,11 +767,11 @@ impl EgressServer {
 
             let mitm_decision = snap.mitm.decide(&dst_host, policy.mitm);
             let mitm_pair = if mitm_decision == MitmDecision::Decrypt {
-                match (snap.auto_tls.clone(), snap.mitm.upstream_tls.clone()) {
-                    (Some(auto_tls), Some(up_tls)) => {
+                match (snap.cert_agent.clone(), snap.mitm.upstream_tls.clone()) {
+                    (Some(cert_agent), Some(up_tls)) => {
                         tstate.mitm_decrypted = true;
                         ctx.add_tag("mitm:selective");
-                        Some((auto_tls, up_tls))
+                        Some((cert_agent, up_tls))
                     }
                     _ => None,
                 }
@@ -810,7 +810,7 @@ impl EgressServer {
                 let relay_t0 = tstate.timeline.begin();
                 match hyper::upgrade::on(req).await {
                     Ok(upgraded) => {
-                        if let Some((auto_tls, upstream_tls)) = mitm_pair {
+                        if let Some((cert_agent, upstream_tls)) = mitm_pair {
                             let mctx = MitmTunnelContext {
                                 listener_name: ctx.listener_name.clone(),
                                 base_client: ctx.client.clone(),
@@ -826,7 +826,7 @@ impl EgressServer {
                                 outer_resp_headers: captured_resp_headers,
                                 policy: pol_c,
                                 snap: snap_c,
-                                auto_tls,
+                                cert_agent,
                                 upstream_tls,
                             };
                             serve_selective_mitm_tunnel(

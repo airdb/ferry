@@ -12,7 +12,7 @@ use ferry_plugin::{build_plugin_with_runtime, HttpPlugin};
 use ferry_router::{
     country_to_region, CidrMatcher, DomainMatcher, GeoResolver, MatchOutcome, PathRouter, TraceStep,
 };
-use ferry_tls::{build_tls_acceptor_with_auto, AutoTlsRuntime, TlsInventory};
+use ferry_tls::{build_tls_acceptor_with_keyless, AutoTlsRuntime, TlsInventory};
 use ferry_trace::{XRayVerifier, DEFAULT_XRAY_CLOCK_SKEW_SECS};
 use ferry_upstream::Upstream;
 use http::{HeaderMap, HeaderName, HeaderValue};
@@ -281,7 +281,12 @@ impl CompiledIngressSnapshot {
                 };
                 tls_acceptors.insert(
                     lname.clone(),
-                    build_tls_acceptor_with_auto(lcfg, &cfg.certificates, listener_auto)?,
+                    build_tls_acceptor_with_keyless(
+                        lcfg,
+                        &cfg.certificates,
+                        listener_auto,
+                        cfg.keyless.as_ref(),
+                    )?,
                 );
             }
         }

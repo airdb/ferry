@@ -514,6 +514,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferry-fcgen"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ferry-tls",
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ferry-fingerprint"
 version = "0.1.0"
 dependencies = [
@@ -571,6 +588,23 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+]
+
+[[package]]
+name = "ferry-keyless"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ferry-tls",
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -685,6 +719,7 @@ dependencies = [
 name = "ferry-tls"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
  "bytes",
  "chrono",
@@ -697,6 +732,7 @@ dependencies = [
  "rustls",
  "rustls-pemfile",
  "serde",
+ "serde_json",
  "sha2",
  "tokio",
  "tokio-rustls",

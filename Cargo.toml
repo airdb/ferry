@@ -24,6 +24,8 @@ members = [
     "bin/ferry",
     "bin/ferry-ctl",
     "bin/ferry-fw",
+    "bin/ferry-fcgen",
+    "bin/ferry-keyless",
 ]
 
 [workspace.package]

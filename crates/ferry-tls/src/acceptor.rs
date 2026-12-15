@@ -1,11 +1,12 @@
 //! Inbound TLS Acceptor, Auto-TLS Runtime, Certificate Inventory & Inbound mTLS (`ferry-tls::acceptor`).
 
 use crate::inspect::{inspect_der_cert, inspect_pem_file, render_cert_prometheus, CertMetadata};
+use crate::keyless::{load_keyless_certified_key, KeylessClient};
 use crate::keygen::{
     generate_self_signed_leaf, is_valid_sni_hostname, normalize_san_list, LocalRootCa,
 };
 use dashmap::DashMap;
-use ferry_config::{CertificateConfig, ListenerConfig, TlsAutoConfig};
+use ferry_config::{CertificateConfig, IngressKeylessConfig, ListenerConfig, TlsAutoConfig};
 use ferry_core::ProxyError;
 use ferry_router::DomainMatcher;
 use rustls::crypto::ring::sign::any_supported_type;
@@ -288,11 +289,39 @@ pub fn build_tls_acceptor_with_auto(
     certs: &BTreeMap<String, CertificateConfig>,
     auto_tls: Option<Arc<AutoTlsRuntime>>,
 ) -> Result<TlsAcceptor, ProxyError> {
+    build_tls_acceptor_with_keyless(listener, certs, auto_tls, None)
+}
+
+pub fn build_tls_acceptor_with_keyless(
+    listener: &ListenerConfig,
+    certs: &BTreeMap<String, CertificateConfig>,
+    auto_tls: Option<Arc<AutoTlsRuntime>>,
+    keyless_cfg: Option<&IngressKeylessConfig>,
+) -> Result<TlsAcceptor, ProxyError> {
     let mut domains = DomainMatcher::new();
     let mut loaded_by_name = BTreeMap::new();
+    let mut shared_keyless_client: Option<Arc<KeylessClient>> = None;
 
     for (name, c) in certs {
-        let ck = Arc::new(load_certified_key(&c.cert_path, &c.key_path)?);
+        let ck = if c.keyless {
+            let client = match &shared_keyless_client {
+                Some(cl) => Arc::clone(cl),
+                None => {
+                    let kcfg = keyless_cfg.ok_or_else(|| {
+                        ProxyError::Config(format!(
+                            "certificate '{name}' has keyless=true but [ingress.keyless] is not configured"
+                        ))
+                    })?;
+                    let cl = KeylessClient::from_config(kcfg)?;
+                    shared_keyless_client = Some(Arc::clone(&cl));
+                    cl
+                }
+            };
+            let key_id = c.key_id.as_deref().unwrap_or(name.as_str());
+            Arc::new(load_keyless_certified_key(&c.cert_path, key_id, client)?)
+        } else {
+            Arc::new(load_certified_key(&c.cert_path, &c.key_path)?)
+        };
         loaded_by_name.insert(name.clone(), Arc::clone(&ck));
         for d in &c.domains {
             domains.insert(d, Arc::clone(&ck));
@@ -413,6 +442,28 @@ pub fn build_mitm_tls_acceptor(
     ])
     .with_no_client_auth()
     .with_cert_resolver(resolver);
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    TlsAcceptor::from(Arc::new(cfg))
+}
+
+#[derive(Debug)]
+struct StaticSingleCertResolver(Arc<CertifiedKey>);
+
+impl ResolvesServerCert for StaticSingleCertResolver {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
+/// Build a single-connection MITM `TlsAcceptor` from a leaf certificate pre-fetched
+/// asynchronously via `CertAgent::fetch(sni).await` (RFC 21: zero blocking in `resolve()`).
+pub fn build_mitm_tls_acceptor_for_cert(cert: Arc<CertifiedKey>) -> TlsAcceptor {
+    let mut cfg = ServerConfig::builder_with_protocol_versions(&[
+        &rustls::version::TLS13,
+        &rustls::version::TLS12,
+    ])
+    .with_no_client_auth()
+    .with_cert_resolver(Arc::new(StaticSingleCertResolver(cert)));
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     TlsAcceptor::from(Arc::new(cfg))
 }

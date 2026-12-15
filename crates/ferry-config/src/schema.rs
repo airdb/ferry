@@ -51,6 +51,9 @@ pub struct FerryConfig {
     pub storages: BTreeMap<String, CacheStorageConfig>,
     #[serde(default)]
     pub certificates: BTreeMap<String, CertificateConfig>,
+    /// Ingress Keyless SSL remote signing cluster (`bin/ferry-keyless` · RFC 22)
+    #[serde(default)]
+    pub keyless: Option<IngressKeylessConfig>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -233,6 +236,9 @@ impl FerryConfig {
             for (k, v) in ing.certificates {
                 self.certificates.entry(k).or_insert(v);
             }
+            if self.keyless.is_none() {
+                self.keyless = ing.keyless;
+            }
         }
     }
 }
@@ -409,6 +415,52 @@ pub struct IngressSection {
     pub upstreams: BTreeMap<String, UpstreamConfig>,
     #[serde(default)]
     pub certificates: BTreeMap<String, CertificateConfig>,
+    #[serde(default)]
+    pub keyless: Option<IngressKeylessConfig>,
+}
+
+/// Ingress Keyless SSL remote signing cluster configuration (`[ingress.keyless]` · RFC 22).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngressKeylessConfig {
+    /// Remote `ferry-keyless` endpoints (e.g. `["127.0.0.1:9445"]` or `["unix:///run/ferry/keyless.sock"]`)
+    #[serde(default)]
+    pub endpoints: Vec<String>,
+    /// Optional mTLS client certificate PEM path for authenticating this edge node to `ferry-keyless`
+    #[serde(default)]
+    pub client_cert_path: Option<String>,
+    /// Optional mTLS client private key PEM path
+    #[serde(default)]
+    pub client_key_path: Option<String>,
+    /// Optional CA PEM path to verify `ferry-keyless` server certificate
+    #[serde(default)]
+    pub ca_cert_path: Option<String>,
+    /// Per-signature remote timeout in milliseconds (default `300`)
+    #[serde(default = "default_keyless_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Maximum concurrent blocking Keyless handshakes allowed on this edge node (default `512`)
+    #[serde(default = "default_keyless_max_handshakes")]
+    pub max_concurrent_handshakes: usize,
+}
+
+impl Default for IngressKeylessConfig {
+    fn default() -> Self {
+        Self {
+            endpoints: Vec::new(),
+            client_cert_path: None,
+            client_key_path: None,
+            ca_cert_path: None,
+            timeout_ms: default_keyless_timeout_ms(),
+            max_concurrent_handshakes: default_keyless_max_handshakes(),
+        }
+    }
+}
+
+fn default_keyless_timeout_ms() -> u64 {
+    300
+}
+
+fn default_keyless_max_handshakes() -> usize {
+    512
 }
 
 pub const DEFAULT_MITM_BYPASS_DOMAINS: &[&str] = &[
@@ -456,6 +508,9 @@ pub struct EgressMitmConfig {
     /// Client/upstream TLS handshake timeout in seconds for MITM tunnels (default `10`)
     #[serde(default = "default_10")]
     pub handshake_timeout_secs: u64,
+    /// Fake certificate issuer / `ferry-fcgen` agent configuration (default `in_process` · RFC 21)
+    #[serde(default)]
+    pub cert_agent: EgressCertAgentConfig,
 }
 
 impl Default for EgressMitmConfig {
@@ -468,8 +523,81 @@ impl Default for EgressMitmConfig {
             upstream_ca_path: None,
             upstream_insecure_skip_verify: false,
             handshake_timeout_secs: 10,
+            cert_agent: EgressCertAgentConfig::default(),
         }
     }
+}
+
+/// Egress MITM fake certificate agent configuration (`[egress.mitm.cert_agent]` · RFC 21).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EgressCertAgentConfig {
+    /// `"in_process"` (default: zero-config embedded issuer) | `"remote"` (standalone `bin/ferry-fcgen`)
+    #[serde(default = "default_cert_agent_mode")]
+    pub mode: String,
+    /// `"uds"` (default) | `"mtls"` | `"tcp"`
+    #[serde(default = "default_cert_agent_transport")]
+    pub transport: String,
+    /// Remote `ferry-fcgen` endpoints (e.g. `["unix:///run/ferry/fcgen.sock"]` or `["127.0.0.1:9443"]`)
+    #[serde(default)]
+    pub endpoints: Vec<String>,
+    /// Optional mTLS client certificate PEM path
+    #[serde(default)]
+    pub client_cert_path: Option<String>,
+    /// Optional mTLS client private key PEM path
+    #[serde(default)]
+    pub client_key_path: Option<String>,
+    /// Optional CA PEM path to verify `ferry-fcgen` server certificate
+    #[serde(default)]
+    pub ca_cert_path: Option<String>,
+    /// Remote signing request timeout in milliseconds (default `500`)
+    #[serde(default = "default_cert_agent_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Bounded leaf certificate cache capacity in proxy (default `4096`)
+    #[serde(default = "default_cert_agent_cache_capacity")]
+    pub cache_capacity: usize,
+    /// Negative cache TTL in seconds for denied hosts (default `10`)
+    #[serde(default = "default_10")]
+    pub negative_cache_secs: u64,
+    /// `"fail_closed"` (default: abort MITM on error) | `"passthrough"` (fallback to L4 ciphertext tunnel)
+    #[serde(default = "default_cert_agent_on_error")]
+    pub on_error: String,
+}
+
+impl Default for EgressCertAgentConfig {
+    fn default() -> Self {
+        Self {
+            mode: default_cert_agent_mode(),
+            transport: default_cert_agent_transport(),
+            endpoints: Vec::new(),
+            client_cert_path: None,
+            client_key_path: None,
+            ca_cert_path: None,
+            timeout_ms: default_cert_agent_timeout_ms(),
+            cache_capacity: default_cert_agent_cache_capacity(),
+            negative_cache_secs: 10,
+            on_error: default_cert_agent_on_error(),
+        }
+    }
+}
+
+fn default_cert_agent_mode() -> String {
+    "in_process".into()
+}
+
+fn default_cert_agent_transport() -> String {
+    "uds".into()
+}
+
+fn default_cert_agent_timeout_ms() -> u64 {
+    500
+}
+
+fn default_cert_agent_cache_capacity() -> usize {
+    4096
+}
+
+fn default_cert_agent_on_error() -> String {
+    "fail_closed".into()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1258,7 +1386,14 @@ pub enum PluginConfig {
 pub struct CertificateConfig {
     pub domains: Vec<String>,
     pub cert_path: String,
+    #[serde(default)]
     pub key_path: String,
+    /// When `true`, edge node holds NO private key and delegates TLS handshake signing to `ferry-keyless` (RFC 22)
+    #[serde(default)]
+    pub keyless: bool,
+    /// Remote key identifier registered on `ferry-keyless` (defaults to certificate map key when omitted)
+    #[serde(default)]
+    pub key_id: Option<String>,
 }
 
 fn default_name() -> String {
