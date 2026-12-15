@@ -13,7 +13,8 @@ use ferry_core::{
     TrafficDirection,
 };
 use ferry_escaper::{
-    is_private_or_metadata_ip, resolve_and_verify_target_detailed, ConnectTraceMeta, EgressEscaper,
+    is_private_or_metadata_ip, resolve_and_verify_target_with_resolver, ConnectTraceMeta,
+    EgressEscaper,
 };
 use ferry_fingerprint::{evaluate_client_fingerprint, parse_tls_client_hello, FpStatsHub};
 use ferry_mirror::MirrorStatsHub;
@@ -555,12 +556,13 @@ impl EgressServer {
 
         // 4. Anti-SSRF DNS resolution & private-IP guard (via ferry-escaper)
         let verified_addr = match policy.escaper.as_ref() {
-            EgressEscaper::Direct { .. } => {
+            EgressEscaper::Direct { resolver, .. } => {
                 let dt0 = tstate.timeline.begin();
-                match resolve_and_verify_target_detailed(
+                match resolve_and_verify_target_with_resolver(
                     &dst_host,
                     dst_port,
                     policy.block_private_ips,
+                    resolver.as_deref(),
                 )
                 .await
                 {

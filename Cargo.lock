@@ -498,6 +498,7 @@ name = "ferry-escaper"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "dashmap",
  "ferry-config",
  "ferry-core",
  "http",
@@ -570,6 +571,7 @@ dependencies = [
  "ferry-config",
  "ferry-conn",
  "ferry-core",
+ "ferry-escaper",
  "ferry-expr",
  "ferry-fingerprint",
  "ferry-mirror",

@@ -12,6 +12,7 @@ use ferry_core::{
     merge_consecutive_slashes, BufferingMode, ClientInfo, IpSource, MetricsStore, PluginAction,
     ProxyError, RequestContext, SimpleResponse, TrafficDirection,
 };
+use ferry_escaper::EgressDnsResolver;
 use ferry_fingerprint::{
     evaluate_client_fingerprint, peek_tls_client_hello, sanitize_and_inject_fp_headers, FpStatsHub,
     PrefixedStream, TlsFingerprint,
@@ -1092,6 +1093,7 @@ impl IngressServer {
                 };
 
                 // Forward with safe retry + Retry Budget + two-tier SubCluster/BLACKHOLE
+                let upstream_dns = snap.resolve_upstream_dns(&route.upstream_name);
                 let mut tried_addrs = Vec::new();
                 let mut attempt = 0u32;
                 loop {
@@ -1106,6 +1108,7 @@ impl IngressServer {
                         &tried_addrs,
                         &trace_ctx,
                         &node_id,
+                        upstream_dns.as_deref(),
                     )
                     .await
                     {
@@ -1669,7 +1672,12 @@ impl IngressServer {
         let subcluster = peer.subcluster.clone();
 
         let connect_dur = Duration::from_secs(timeouts.upstream_connect_secs.max(1));
-        let stream = match tokio::time::timeout(connect_dur, TcpStream::connect(&target_addr)).await
+        let ws_dns = self.snapshot.load().resolve_upstream_dns(&route.upstream_name);
+        let stream = match tokio::time::timeout(
+            connect_dur,
+            connect_ingress_upstream_tcp(&target_addr, ws_dns.as_deref()),
+        )
+        .await
         {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
@@ -2138,6 +2146,42 @@ fn is_upgrade_request(headers: &HeaderMap) -> bool {
         })
 }
 
+async fn connect_ingress_upstream_tcp(
+    target_addr: &str,
+    dns_resolver: Option<&EgressDnsResolver>,
+) -> std::io::Result<TcpStream> {
+    if let Some(resolver) = dns_resolver {
+        if target_addr.parse::<SocketAddr>().is_err() {
+            if let Some((raw_host, raw_port)) = target_addr.rsplit_once(':') {
+                if let Ok(port) = raw_port.parse::<u16>() {
+                    let host = raw_host.trim_matches(|c| c == '[' || c == ']');
+                    let ips = resolver.resolve_ips(host).await.map_err(|e| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::Other,
+                            format!(
+                                "DNS resolution failed ({}): {e}",
+                                resolver.diagnostic_tag()
+                            ),
+                        )
+                    })?;
+                    let mut last_err = std::io::Error::new(
+                        std::io::ErrorKind::AddrNotAvailable,
+                        "no resolved addresses",
+                    );
+                    for ip in ips {
+                        match TcpStream::connect(SocketAddr::new(ip, port)).await {
+                            Ok(s) => return Ok(s),
+                            Err(e) => last_err = e,
+                        }
+                    }
+                    return Err(last_err);
+                }
+            }
+        }
+    }
+    TcpStream::connect(target_addr).await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn forward_once(
     pool: &UpstreamPool,
@@ -2148,6 +2192,7 @@ async fn forward_once(
     exclude: &[String],
     trace_ctx: &TraceContext,
     node_id: &str,
+    dns_resolver: Option<&EgressDnsResolver>,
 ) -> Result<
     (
         Response<Incoming>,
@@ -2294,10 +2339,15 @@ async fn forward_once(
         }
     }
 
-    // Slow path: dial a fresh TCP socket (with TCP_NODELAY)
+    // Slow path: dial a fresh TCP socket (resolving hostnames via `[ingress.dns.*]` when configured)
     conn_pool.record_miss();
     let connect_dur = Duration::from_secs(timeouts.upstream_connect_secs.max(1));
-    let stream = match tokio::time::timeout(connect_dur, TcpStream::connect(&target_addr)).await {
+    let stream = match tokio::time::timeout(
+        connect_dur,
+        connect_ingress_upstream_tcp(&target_addr, dns_resolver),
+    )
+    .await
+    {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             pool.record_peer_failure(&peer);

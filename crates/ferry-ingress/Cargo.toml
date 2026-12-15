@@ -12,6 +12,7 @@ ferry-cache.workspace = true
 ferry-config.workspace = true
 ferry-conn.workspace = true
 ferry-core.workspace = true
+ferry-escaper.workspace = true
 ferry-expr.workspace = true
 ferry-fingerprint.workspace = true
 ferry-mirror.workspace = true

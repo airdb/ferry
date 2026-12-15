@@ -4,8 +4,10 @@ use ferry_cache::{CacheSpec, Singleflight, TieredCache};
 use ferry_config::validate::parse_cidr_or_ip;
 use ferry_config::{
     resolve_secret, validate_config, FallbackConfig, FerryConfig, RouteCacheConfig, TimeoutConfig,
+    UpstreamConfig,
 };
 use ferry_core::{AtomicPosture, BufferingMode, ClientInfo, GeoInfo, ProxyError, RequestContext};
+use ferry_escaper::EgressDnsResolver;
 use ferry_expr::Condition;
 use ferry_mirror::{CompiledMirrorRule, MirrorFanout, MirrorRuleSpec, MirrorTarget};
 use ferry_plugin::{build_plugin_with_runtime, HttpPlugin};
@@ -70,6 +72,7 @@ pub struct CompiledIngressSnapshot {
     pub routes_by_listener: BTreeMap<String, Vec<Arc<CompiledRoute>>>,
     path_index_by_listener: BTreeMap<String, PathRouter<usize>>,
     pub upstreams: BTreeMap<String, Upstream>,
+    pub dns_resolvers: BTreeMap<String, Arc<EgressDnsResolver>>,
     pub caches: BTreeMap<String, Arc<TieredCache>>,
     pub singleflight: Arc<Singleflight>,
     pub tls_acceptors: BTreeMap<String, TlsAcceptor>,
@@ -123,6 +126,17 @@ fn default_ip() -> String {
 }
 
 impl CompiledIngressSnapshot {
+    /// Resolve the configured `[ingress.dns.*]` resolver for a given upstream pool
+    /// (falls back to `[ingress.dns.resolver]` when present, else `None` -> system DNS).
+    pub fn resolve_upstream_dns(&self, upstream_name: &str) -> Option<Arc<EgressDnsResolver>> {
+        if let Some(UpstreamConfig::UpstreamPool(pool)) = self.config.upstreams.get(upstream_name) {
+            if let Some(rname) = &pool.resolver {
+                return self.dns_resolvers.get(rname).cloned();
+            }
+        }
+        self.dns_resolvers.get("resolver").cloned()
+    }
+
     pub fn compile(cfg: FerryConfig) -> Result<Self, ProxyError> {
         Self::compile_with_posture(cfg, Arc::new(AtomicPosture::default()))
     }
@@ -207,6 +221,14 @@ impl CompiledIngressSnapshot {
             plugins_map.insert(
                 name.clone(),
                 build_plugin_with_runtime(name, pcfg, Arc::clone(&posture), audit.clone())?,
+            );
+        }
+
+        let mut dns_resolvers = BTreeMap::new();
+        for (name, rcfg) in &cfg.ingress_dns {
+            dns_resolvers.insert(
+                name.clone(),
+                Arc::new(EgressDnsResolver::from_config(name, rcfg)?),
             );
         }
 
@@ -439,6 +461,7 @@ impl CompiledIngressSnapshot {
             routes_by_listener,
             path_index_by_listener,
             upstreams,
+            dns_resolvers,
             caches,
             singleflight,
             tls_acceptors,

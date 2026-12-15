@@ -217,6 +217,15 @@ pub fn validate_config(cfg: &FerryConfig) -> Result<(), ProxyError> {
 
     for (uname, upstream) in &cfg.upstreams {
         validate_upstream(uname, upstream)?;
+        if let UpstreamConfig::UpstreamPool(pool) = upstream {
+            if let Some(rname) = &pool.resolver {
+                if !cfg.ingress_dns.contains_key(rname) {
+                    return Err(ProxyError::Config(format!(
+                        "upstream '{uname}' references unknown ingress dns resolver '{rname}'"
+                    )));
+                }
+            }
+        }
     }
 
     for (rname, route) in &cfg.routes {
@@ -298,6 +307,34 @@ pub fn validate_config(cfg: &FerryConfig) -> Result<(), ProxyError> {
                 Condition::compile(mcond).map_err(|e| {
                     ProxyError::Config(format!("route '{rname}' mirror invalid condition: {e}"))
                 })?;
+            }
+        }
+    }
+
+    // Validate Ingress DNS resolvers (`[ingress.dns.*]`)
+    for (rname, rcfg) in &cfg.ingress_dns {
+        if rcfg.servers.is_empty() {
+            return Err(ProxyError::Config(format!(
+                "ingress dns resolver '{rname}' requires at least one DNS server in `servers`"
+            )));
+        }
+        if rcfg.timeout_ms == 0 {
+            return Err(ProxyError::Config(format!(
+                "ingress dns resolver '{rname}' timeout_ms must be >= 1"
+            )));
+        }
+        for srv in &rcfg.servers {
+            let trimmed = srv.trim();
+            let valid = trimmed.parse::<SocketAddr>().is_ok()
+                || trimmed
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok();
+            if !valid {
+                return Err(ProxyError::Config(format!(
+                    "ingress dns resolver '{rname}' invalid DNS server '{srv}' (expected ip or ip:port)"
+                )));
             }
         }
     }
@@ -422,15 +459,87 @@ pub fn validate_config(cfg: &FerryConfig) -> Result<(), ProxyError> {
         }
     }
 
+    for (rname, rcfg) in &cfg.egress.dns {
+        if rcfg.servers.is_empty() {
+            return Err(ProxyError::Config(format!(
+                "egress dns resolver '{rname}' requires at least one DNS server in `servers`"
+            )));
+        }
+        if rcfg.timeout_ms == 0 {
+            return Err(ProxyError::Config(format!(
+                "egress dns resolver '{rname}' timeout_ms must be >= 1"
+            )));
+        }
+        for srv in &rcfg.servers {
+            let trimmed = srv.trim();
+            let valid = trimmed.parse::<SocketAddr>().is_ok()
+                || trimmed
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok();
+            if !valid {
+                return Err(ProxyError::Config(format!(
+                    "egress dns resolver '{rname}' invalid DNS server '{srv}' (expected ip or ip:port)"
+                )));
+            }
+        }
+    }
+
     for (ename, esc) in &cfg.egress.escapers {
         match esc {
-            EgressEscaperConfig::Direct { bind_ip, .. } => {
+            EgressEscaperConfig::Direct {
+                bind_ip,
+                interface,
+                resolver,
+                ..
+            } => {
                 if let Some(ip) = bind_ip {
                     ip.parse::<std::net::IpAddr>().map_err(|e| {
                         ProxyError::Config(format!(
                             "egress escaper '{ename}' invalid bind_ip '{ip}': {e}"
                         ))
                     })?;
+                }
+                if let Some(iface) = interface {
+                    if iface.trim().is_empty() {
+                        return Err(ProxyError::Config(format!(
+                            "egress escaper '{ename}' interface cannot be empty"
+                        )));
+                    }
+                }
+                if let Some(rname) = resolver {
+                    if !cfg.egress.dns.contains_key(rname) {
+                        return Err(ProxyError::Config(format!(
+                            "egress escaper '{ename}' references unknown egress dns resolver '{rname}'"
+                        )));
+                    }
+                }
+            }
+            EgressEscaperConfig::Interface {
+                name,
+                bind_ip,
+                resolver,
+                ..
+            } => {
+                if name.trim().is_empty() {
+                    return Err(ProxyError::Config(format!(
+                        "egress escaper '{ename}' interface name cannot be empty"
+                    )));
+                }
+                if let Some(ip) = bind_ip {
+                    ip.parse::<std::net::IpAddr>().map_err(|e| {
+                        ProxyError::Config(format!(
+                            "egress escaper '{ename}' invalid bind_ip '{ip}': {e}"
+                        ))
+                    })?;
+                }
+                if let Some(rname) = resolver {
+                    if !cfg.egress.dns.contains_key(rname) {
+                        return Err(ProxyError::Config(format!(
+                            "egress escaper '{ename}' references unknown egress dns resolver '{rname}'"
+                        )));
+                    }
                 }
             }
             EgressEscaperConfig::ProxyChain { proxy_addr, .. } => {
@@ -996,5 +1105,52 @@ keyless = true
         let mut cfg_ok: FerryConfig = toml::from_str(&valid_keyless).unwrap();
         cfg_ok.normalize();
         validate_config(&cfg_ok).unwrap();
+
+        // 6. Named [egress.dns.resolver] + [egress.escapers.interface] name = "eth0"
+        let valid_resolver = r#"
+[egress.listeners.proxy_3128]
+addr = "127.0.0.1:3128"
+
+[egress.dns.resolver]
+servers = ["1.1.1.1:53", "8.8.8.8"]
+timeout_ms = 1500
+
+[egress.escapers.interface]
+name = "eth0"
+resolver = "resolver"
+"#;
+        let cfg_res: FerryConfig = toml::from_str(valid_resolver).unwrap();
+        validate_config(&cfg_res).unwrap();
+
+        let bad_resolver_ref = valid_resolver.replace("resolver = \"resolver\"", "resolver = \"missing_dns\"");
+        let cfg_bad_ref: FerryConfig = toml::from_str(&bad_resolver_ref).unwrap();
+        assert!(validate_config(&cfg_bad_ref).is_err());
+
+        // 7. Named [ingress.dns.resolver] referenced by [ingress.upstreams.*]
+        let valid_ingress_dns = r#"
+[ingress.listeners.http]
+addr = "127.0.0.1:8080"
+
+[ingress.dns.resolver]
+servers = ["10.0.0.53:53", "1.1.1.1"]
+timeout_ms = 1000
+
+[ingress.upstreams.api_pool]
+type = "upstream_pool"
+resolver = "resolver"
+targets = [{ addr = "api.internal:8080" }]
+
+[ingress.routes.r1]
+listener = "http"
+upstream = "api_pool"
+"#;
+        let mut cfg_ing_dns: FerryConfig = toml::from_str(valid_ingress_dns).unwrap();
+        cfg_ing_dns.normalize();
+        validate_config(&cfg_ing_dns).unwrap();
+
+        let bad_ing_dns = valid_ingress_dns.replace("resolver = \"resolver\"", "resolver = \"unknown_dns\"");
+        let mut cfg_bad_ing: FerryConfig = toml::from_str(&bad_ing_dns).unwrap();
+        cfg_bad_ing.normalize();
+        assert!(validate_config(&cfg_bad_ing).is_err());
     }
 }

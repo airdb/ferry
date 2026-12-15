@@ -180,7 +180,7 @@ connect_timeout_secs = 10
 listener = "corp_proxy"
 priority = 10
 # Explicit allowlist (omit or set ["*"] to allow any IPv4/IPv6/domain; *.domain matches apex too)
-allow_domains = ["*.github.com", "*.openai.com", "*.ifconfig.io", "example.com"]
+allow_domains = ["*.github.com", "*.openai.com", "*.ifconfig.io", "*.aid.run", "example.com"]
 deny_domains = ["evil.example.com"]
 allow_ports = []
 # Anti-SSRF guard blocks cloud metadata (169.254.169.254) & private LAN; set false if internal IPs should also pass

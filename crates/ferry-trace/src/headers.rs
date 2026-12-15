@@ -74,6 +74,10 @@ pub fn format_proxy_status(
     )
 }
 
+/// Hard cap on total RFC 9209 `Proxy-Status` header bytes across multi-hop chains.
+/// When exceeded, preserves the leftmost root-cause hop and rightmost current hop.
+pub const MAX_PROXY_STATUS_BYTES: usize = 1024;
+
 /// Builds an RFC 9209 `Proxy-Status` header respecting `Safe` (anti-topology-leakage) vs `Verbose` (X-Ray) mode.
 #[allow(clippy::too_many_arguments)]
 pub fn format_proxy_status_scoped(
@@ -105,11 +109,13 @@ pub fn format_proxy_status_scoped(
         None => String::new(),
     };
     if let Some(prev) = upstream_existing.filter(|s| !s.trim().is_empty()) {
-        if reason_code == "OK" || reason_code == "EGR_CHAIN_PARENT_REJECT" {
-            return format!("{prev}, {clean_node}{nh_part}; received-status={status}");
-        }
-        let err_tok = rfc9209_error_token(reason_code);
-        return format!("{prev}, {clean_node}; error={err_tok}{nh_part}; details=\"{reason_code}\"");
+        let self_entry = if reason_code == "OK" || reason_code == "EGR_CHAIN_PARENT_REJECT" {
+            format!("{clean_node}{nh_part}; received-status={status}")
+        } else {
+            let err_tok = rfc9209_error_token(reason_code);
+            format!("{clean_node}; error={err_tok}{nh_part}; details=\"{reason_code}\"")
+        };
+        return join_proxy_status_bounded(prev, &self_entry);
     }
 
     if reason_code == "OK" {
@@ -118,10 +124,56 @@ pub fn format_proxy_status_scoped(
 
     let err_tok = rfc9209_error_token(reason_code);
     let msg = match detail {
-        Some(d) if !d.is_empty() => format!("{reason_code}: {}", sanitize_quoted(d)),
+        Some(d) if !d.is_empty() => {
+            let compact = compact_proxy_status_detail(d, next_hop);
+            format!("{reason_code}: {}", sanitize_quoted(compact))
+        }
         _ => reason_code.to_string(),
     };
     format!("{clean_node}; error={err_tok}{nh_part}; details=\"{msg}\"")
+}
+
+/// Strip redundant `"upstream connect failed (<next_hop>): "` wrapper when `next-hop` is already emitted.
+fn compact_proxy_status_detail<'a>(detail: &'a str, next_hop: Option<&str>) -> &'a str {
+    if let Some(nh) = next_hop {
+        if let Some(rest) = detail.strip_prefix("upstream connect failed (") {
+            if let Some(after_nh) = rest.strip_prefix(nh) {
+                if let Some(clean) = after_nh.strip_prefix("): ") {
+                    return clean;
+                }
+            }
+        }
+    }
+    detail
+}
+
+/// Join upstream `Proxy-Status` chain with current hop while enforcing `MAX_PROXY_STATUS_BYTES`.
+/// On overflow, keeps the leftmost root-cause hop + `, ..., ` + current hop.
+fn join_proxy_status_bounded(prev: &str, self_entry: &str) -> String {
+    let combined = format!("{prev}, {self_entry}");
+    if combined.len() <= MAX_PROXY_STATUS_BYTES {
+        return combined;
+    }
+    let root_hop = split_first_proxy_status_member(prev);
+    let elided = format!("{root_hop}, ..., {self_entry}");
+    if elided.len() <= MAX_PROXY_STATUS_BYTES {
+        elided
+    } else {
+        elided.chars().take(MAX_PROXY_STATUS_BYTES).collect()
+    }
+}
+
+/// Extract the first RFC 9209 member from a comma-separated `Proxy-Status` header (ignoring commas inside quotes).
+fn split_first_proxy_status_member(s: &str) -> &str {
+    let mut in_quotes = false;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => return s[..idx].trim(),
+            _ => {}
+        }
+    }
+    s.trim()
 }
 
 /// Builds a compact W3C `Server-Timing` header value (Level `1`, without `;desc`), prepending any downstream/parent hop timings.
@@ -383,5 +435,47 @@ mod tests {
             format_match_steps_compact(&steps, Some(&dns)),
             "canary:skipped(condition_false) -> ping:matched | dns=[1.1.1.1]"
         );
+    }
+
+    #[test]
+    fn test_compact_dns_detail_and_proxy_status_max_bytes_cap() {
+        // Redundant `upstream connect failed (<next-hop>): ` prefix is stripped
+        let ps = format_proxy_status_scoped(
+            ProxyStatusMode::Verbose,
+            "proxy-3",
+            "req-1",
+            "EGR_DNS_FAILED",
+            502,
+            Some("xxx.aid.run:443"),
+            Some("upstream connect failed (xxx.aid.run:443): dns=127.0.0.11; Name does not resolve"),
+            None,
+        );
+        assert_eq!(
+            ps,
+            "proxy-3; error=dns_error; next-hop=\"xxx.aid.run:443\"; details=\"EGR_DNS_FAILED: dns=127.0.0.11; Name does not resolve\""
+        );
+
+        // Multi-hop chain exceeding MAX_PROXY_STATUS_BYTES preserves leftmost root hop + rightmost current hop
+        let mut chain = ps;
+        for i in (1..=20).rev() {
+            chain = format_proxy_status_scoped(
+                ProxyStatusMode::Verbose,
+                &format!("ferry-hop-node-{i:02}"),
+                "req-1",
+                "EGR_CHAIN_PARENT_REJECT",
+                502,
+                Some(&format!("ferry-hop-node-{:02}.corp.internal:3128", i + 1)),
+                None,
+                Some(&chain),
+            );
+        }
+        assert!(
+            chain.len() <= MAX_PROXY_STATUS_BYTES,
+            "expected <= {MAX_PROXY_STATUS_BYTES} bytes, got {}",
+            chain.len()
+        );
+        assert!(chain.starts_with("proxy-3; error=dns_error;"));
+        assert!(chain.contains(", ..., "));
+        assert!(chain.ends_with("ferry-hop-node-01; next-hop=\"ferry-hop-node-02.corp.internal:3128\"; received-status=502"));
     }
 }

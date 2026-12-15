@@ -1,3 +1,4 @@
+use crate::resolver::EgressDnsResolver;
 use ferry_core::ProxyError;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -62,10 +63,68 @@ pub async fn resolve_and_verify_target(
 }
 
 /// Detailed DNS + Anti-SSRF check returning all resolved IPs and any blocked private/metadata IP for FlightRecorder traces.
+/// Read active system DNS nameservers from `/etc/resolv.conf` (zero-overhead: only called on DNS error path).
+pub fn active_system_dns_servers() -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string("/etc/resolv.conf") else {
+        return Vec::new();
+    };
+    parse_resolv_conf_nameservers(&raw)
+}
+
+fn parse_resolv_conf_nameservers(raw: &str) -> Vec<String> {
+    let mut servers = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        if parts.next() == Some("nameserver") {
+            if let Some(ip) = parts.next() {
+                let clean = ip.trim_end_matches(|c| c == '#' || c == ';');
+                if !clean.is_empty() && !servers.iter().any(|s| s == clean) {
+                    servers.push(clean.to_string());
+                    if servers.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    servers
+}
+
+fn format_dns_servers_tag() -> String {
+    let servers = active_system_dns_servers();
+    if servers.is_empty() {
+        "dns=system".to_string()
+    } else if servers.len() > 2 {
+        format!("dns={},{},+{}", servers[0], servers[1], servers.len() - 2)
+    } else {
+        format!("dns={}", servers.join(","))
+    }
+}
+
+fn compact_os_dns_err(err: &std::io::Error) -> String {
+    let raw = err.to_string();
+    raw.strip_prefix("failed to lookup address information: ")
+        .unwrap_or(&raw)
+        .to_string()
+}
+
 pub async fn resolve_and_verify_target_detailed(
     host: &str,
     port: u16,
     block_private_ips: bool,
+) -> Result<ResolvedTarget, SsrfResolveError> {
+    resolve_and_verify_target_with_resolver(host, port, block_private_ips, None).await
+}
+
+pub async fn resolve_and_verify_target_with_resolver(
+    host: &str,
+    port: u16,
+    block_private_ips: bool,
+    resolver: Option<&EgressDnsResolver>,
 ) -> Result<ResolvedTarget, SsrfResolveError> {
     let clean_host = host
         .trim()
@@ -88,23 +147,45 @@ pub async fn resolve_and_verify_target_detailed(
         });
     }
 
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean_host, port))
-        .await
-        .map_err(|e| SsrfResolveError {
-            error: ProxyError::UpstreamConnect {
-                target: format!("{host}:{port}"),
-                detail: format!("DNS resolution failed: {e}"),
-            },
-            resolved_ips: vec![],
-            blocked_ip: None,
-        })?
-        .collect();
+    let addrs: Vec<SocketAddr> = if let Some(custom) = resolver {
+        let ips = custom.resolve_ips(clean_host).await.map_err(|e| {
+            let tag = custom.diagnostic_tag();
+            SsrfResolveError {
+                error: ProxyError::UpstreamConnect {
+                    target: format!("{host}:{port}"),
+                    detail: format!("{tag}; {e}"),
+                },
+                resolved_ips: vec![],
+                blocked_ip: None,
+            }
+        })?;
+        ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
+    } else {
+        tokio::net::lookup_host((clean_host, port))
+            .await
+            .map_err(|e| {
+                let tag = format_dns_servers_tag();
+                let short_err = compact_os_dns_err(&e);
+                SsrfResolveError {
+                    error: ProxyError::UpstreamConnect {
+                        target: format!("{host}:{port}"),
+                        detail: format!("{tag}; {short_err}"),
+                    },
+                    resolved_ips: vec![],
+                    blocked_ip: None,
+                }
+            })?
+            .collect()
+    };
 
     if addrs.is_empty() {
+        let tag = resolver
+            .map(EgressDnsResolver::diagnostic_tag)
+            .unwrap_or_else(format_dns_servers_tag);
         return Err(SsrfResolveError {
             error: ProxyError::UpstreamConnect {
                 target: format!("{host}:{port}"),
-                detail: "DNS returned no addresses".into(),
+                detail: format!("{tag}; no addresses"),
             },
             resolved_ips: vec![],
             blocked_ip: None,
@@ -155,5 +236,22 @@ mod tests {
         assert!(!is_private_or_metadata_ip("1.1.1.1".parse().unwrap()));
         assert!(!is_private_or_metadata_ip("8.8.8.8".parse().unwrap()));
         assert!(!is_private_or_metadata_ip("2606:4700:4700::1111".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_parse_resolv_conf_nameservers() {
+        let sample = "\
+# Docker embedded DNS
+search localdomain
+nameserver 127.0.0.11
+nameserver 8.8.8.8 # fallback
+nameserver 127.0.0.11
+; commented nameserver 1.1.1.1
+nameserver 2606:4700:4700::1111
+";
+        assert_eq!(
+            parse_resolv_conf_nameservers(sample),
+            vec!["127.0.0.11", "8.8.8.8", "2606:4700:4700::1111"]
+        );
     }
 }

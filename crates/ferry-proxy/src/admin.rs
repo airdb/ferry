@@ -979,6 +979,7 @@ fn collect_egress_overview(engine: &FerryEngine) -> EgressOverview {
             EgressEscaper::Direct {
                 bind_ip,
                 connect_timeout,
+                ..
             } => EgressEscaperSummary {
                 name: name.clone(),
                 kind: "direct".into(),

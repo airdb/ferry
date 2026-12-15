@@ -54,6 +54,9 @@ pub struct FerryConfig {
     /// Ingress Keyless SSL remote signing cluster (`bin/ferry-keyless` · RFC 22)
     #[serde(default)]
     pub keyless: Option<IngressKeylessConfig>,
+    /// Named Ingress upstream DNS resolvers (`[ingress.dns.<name>]`, e.g. `[ingress.dns.resolver]`)
+    #[serde(default)]
+    pub ingress_dns: BTreeMap<String, EgressResolverConfig>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -239,6 +242,9 @@ impl FerryConfig {
             if self.keyless.is_none() {
                 self.keyless = ing.keyless;
             }
+            for (k, v) in ing.dns {
+                self.ingress_dns.entry(k).or_insert(v);
+            }
         }
     }
 }
@@ -417,6 +423,9 @@ pub struct IngressSection {
     pub certificates: BTreeMap<String, CertificateConfig>,
     #[serde(default)]
     pub keyless: Option<IngressKeylessConfig>,
+    /// Named Ingress upstream DNS resolvers (`[ingress.dns.<name>]`, e.g. `[ingress.dns.resolver]`)
+    #[serde(default, alias = "resolver", alias = "resolvers")]
+    pub dns: BTreeMap<String, EgressResolverConfig>,
 }
 
 /// Ingress Keyless SSL remote signing cluster configuration (`[ingress.keyless]` · RFC 22).
@@ -608,9 +617,49 @@ pub struct EgressSection {
     pub listeners: BTreeMap<String, EgressListenerConfig>,
     #[serde(default)]
     pub policies: BTreeMap<String, EgressPolicyConfig>,
-    /// Outbound escapers (`ferry-escaper`: direct / proxy_chain / deny; accepts legacy `outbounds` alias)
+    /// Named outbound DNS resolvers (`[egress.dns.<name>]`, e.g. `[egress.dns.resolver]`;
+    /// also accepts legacy `[egress.resolver.*]` / `[egress.resolvers.*]` aliases)
+    #[serde(default, alias = "resolver", alias = "resolvers")]
+    pub dns: BTreeMap<String, EgressResolverConfig>,
+    /// Outbound escapers (`ferry-escaper`: direct / interface / proxy_chain / deny; accepts legacy `outbounds` alias)
     #[serde(default, alias = "outbounds")]
     pub escapers: BTreeMap<String, EgressEscaperConfig>,
+}
+
+/// Named outbound DNS resolver configuration (`[egress.resolver.<name>]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EgressResolverConfig {
+    /// Upstream DNS servers (`ip` or `ip:port`, default port `53`, e.g. `["1.1.1.1:53", "8.8.8.8:53"]`)
+    #[serde(default)]
+    pub servers: Vec<String>,
+    /// Per-query timeout in milliseconds (default `2000`)
+    #[serde(default = "default_resolver_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Fallback / minimum cache TTL in seconds (default `60`)
+    #[serde(default = "default_resolver_cache_ttl_secs")]
+    pub cache_ttl_secs: u64,
+    /// Query IPv4 (A) records before IPv6 (AAAA) records (default `true`)
+    #[serde(default = "default_true")]
+    pub prefer_ipv4: bool,
+}
+
+impl Default for EgressResolverConfig {
+    fn default() -> Self {
+        Self {
+            servers: Vec::new(),
+            timeout_ms: default_resolver_timeout_ms(),
+            cache_ttl_secs: default_resolver_cache_ttl_secs(),
+            prefer_ipv4: true,
+        }
+    }
+}
+
+fn default_resolver_timeout_ms() -> u64 {
+    2000
+}
+
+fn default_resolver_cache_ttl_secs() -> u64 {
+    60
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -714,13 +763,32 @@ impl EgressPolicyConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EgressEscaperConfig {
     Direct {
-        /// Optional local source IP to bind outbound sockets to (multi-IP egress pool)
+        /// Optional local source IP on the NIC to bind outbound sockets to
         #[serde(default)]
         bind_ip: Option<String>,
+        /// Optional network interface name (e.g. `"eth0"`)
+        #[serde(default)]
+        interface: Option<String>,
+        /// Optional named resolver from `[egress.dns.*]` (defaults to `[egress.dns.resolver]` if present, else system DNS)
+        #[serde(default)]
+        resolver: Option<String>,
+        #[serde(default = "default_10")]
+        connect_timeout_secs: u64,
+    },
+    /// Bind outbound traffic to a named network interface (`[egress.escapers.interface] name = "eth0"`).
+    Interface {
+        /// Network interface name (e.g. `"eth0"`, `"en0"`)
+        name: String,
+        /// Optional source IP on that interface
+        #[serde(default)]
+        bind_ip: Option<String>,
+        /// Optional named resolver from `[egress.dns.*]`
+        #[serde(default)]
+        resolver: Option<String>,
         #[serde(default = "default_10")]
         connect_timeout_secs: u64,
     },
@@ -740,6 +808,115 @@ pub enum EgressEscaperConfig {
         #[serde(default = "default_egress_deny_msg")]
         message: String,
     },
+}
+
+impl<'de> Deserialize<'de> for EgressEscaperConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum TaggedEscaper {
+            Direct {
+                #[serde(default)]
+                bind_ip: Option<String>,
+                #[serde(default)]
+                interface: Option<String>,
+                #[serde(default)]
+                resolver: Option<String>,
+                #[serde(default = "default_10")]
+                connect_timeout_secs: u64,
+            },
+            Interface {
+                name: String,
+                #[serde(default)]
+                bind_ip: Option<String>,
+                #[serde(default)]
+                resolver: Option<String>,
+                #[serde(default = "default_10")]
+                connect_timeout_secs: u64,
+            },
+            ProxyChain {
+                proxy_addr: String,
+                #[serde(default)]
+                username: Option<String>,
+                #[serde(default)]
+                password: Option<String>,
+                #[serde(default = "default_10")]
+                connect_timeout_secs: u64,
+            },
+            Deny {
+                #[serde(default = "default_403")]
+                status: u16,
+                #[serde(default = "default_egress_deny_msg")]
+                message: String,
+            },
+        }
+
+        #[derive(Deserialize)]
+        struct InterfaceShorthand {
+            name: String,
+            #[serde(default)]
+            bind_ip: Option<String>,
+            #[serde(default)]
+            resolver: Option<String>,
+            #[serde(default = "default_10")]
+            connect_timeout_secs: u64,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Helper {
+            Tagged(TaggedEscaper),
+            InterfaceOnly(InterfaceShorthand),
+        }
+
+        match Helper::deserialize(deserializer)? {
+            Helper::Tagged(TaggedEscaper::Direct {
+                bind_ip,
+                interface,
+                resolver,
+                connect_timeout_secs,
+            }) => Ok(Self::Direct {
+                bind_ip,
+                interface,
+                resolver,
+                connect_timeout_secs,
+            }),
+            Helper::Tagged(TaggedEscaper::Interface {
+                name,
+                bind_ip,
+                resolver,
+                connect_timeout_secs,
+            })
+            | Helper::InterfaceOnly(InterfaceShorthand {
+                name,
+                bind_ip,
+                resolver,
+                connect_timeout_secs,
+            }) => Ok(Self::Interface {
+                name,
+                bind_ip,
+                resolver,
+                connect_timeout_secs,
+            }),
+            Helper::Tagged(TaggedEscaper::ProxyChain {
+                proxy_addr,
+                username,
+                password,
+                connect_timeout_secs,
+            }) => Ok(Self::ProxyChain {
+                proxy_addr,
+                username,
+                password,
+                connect_timeout_secs,
+            }),
+            Helper::Tagged(TaggedEscaper::Deny { status, message }) => {
+                Ok(Self::Deny { status, message })
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1026,6 +1203,9 @@ pub enum UpstreamConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpstreamPoolConfig {
+    /// Optional named DNS resolver from `[ingress.dns.*]` (defaults to `[ingress.dns.resolver]` if present)
+    #[serde(default)]
+    pub resolver: Option<String>,
     #[serde(default = "default_lb")]
     pub lb: String, // swrr | wlc | consistent_hash | priority_failover
     #[serde(default)]
@@ -1069,6 +1249,7 @@ pub struct UpstreamPoolConfig {
 impl Default for UpstreamPoolConfig {
     fn default() -> Self {
         Self {
+            resolver: None,
             lb: default_lb(),
             consistent_hash_key: None,
             failover_order: Vec::new(),

@@ -1,9 +1,12 @@
+use crate::resolver::EgressDnsResolver;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use ferry_config::{resolve_secret, EgressEscaperConfig};
 use ferry_core::ProxyError;
 use http::StatusCode;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
@@ -36,6 +39,8 @@ pub struct EscaperDialError {
 pub enum EgressEscaper {
     Direct {
         bind_ip: Option<IpAddr>,
+        interface: Option<String>,
+        resolver: Option<Arc<EgressDnsResolver>>,
         connect_timeout: Duration,
     },
     ProxyChain {
@@ -51,9 +56,18 @@ pub enum EgressEscaper {
 
 impl EgressEscaper {
     pub fn from_config(cfg: &EgressEscaperConfig) -> Result<Self, ProxyError> {
+        Self::from_config_with_resolvers(cfg, &BTreeMap::new())
+    }
+
+    pub fn from_config_with_resolvers(
+        cfg: &EgressEscaperConfig,
+        resolvers: &BTreeMap<String, Arc<EgressDnsResolver>>,
+    ) -> Result<Self, ProxyError> {
         match cfg {
             EgressEscaperConfig::Direct {
                 bind_ip,
+                interface,
+                resolver,
                 connect_timeout_secs,
             } => {
                 let parsed_bind = match bind_ip {
@@ -62,8 +76,45 @@ impl EgressEscaper {
                     })?),
                     None => None,
                 };
+                let resolved_dns = match resolver {
+                    Some(rname) => Some(resolvers.get(rname).cloned().ok_or_else(|| {
+                        ProxyError::Config(format!(
+                            "egress escaper references unknown resolver '{rname}'"
+                        ))
+                    })?),
+                    None => resolvers.get("resolver").cloned(),
+                };
                 Ok(EgressEscaper::Direct {
                     bind_ip: parsed_bind,
+                    interface: interface.clone(),
+                    resolver: resolved_dns,
+                    connect_timeout: Duration::from_secs((*connect_timeout_secs).max(1)),
+                })
+            }
+            EgressEscaperConfig::Interface {
+                name,
+                bind_ip,
+                resolver,
+                connect_timeout_secs,
+            } => {
+                let parsed_bind = match bind_ip {
+                    Some(ip) => Some(ip.parse::<IpAddr>().map_err(|e| {
+                        ProxyError::Config(format!("invalid egress bind_ip '{ip}': {e}"))
+                    })?),
+                    None => None,
+                };
+                let resolved_dns = match resolver {
+                    Some(rname) => Some(resolvers.get(rname).cloned().ok_or_else(|| {
+                        ProxyError::Config(format!(
+                            "egress escaper references unknown resolver '{rname}'"
+                        ))
+                    })?),
+                    None => resolvers.get("resolver").cloned(),
+                };
+                Ok(EgressEscaper::Direct {
+                    bind_ip: parsed_bind,
+                    interface: Some(name.clone()),
+                    resolver: resolved_dns,
                     connect_timeout: Duration::from_secs((*connect_timeout_secs).max(1)),
                 })
             }
@@ -132,7 +183,9 @@ impl EgressEscaper {
             }),
             EgressEscaper::Direct {
                 bind_ip,
+                interface,
                 connect_timeout,
+                ..
             } => {
                 let target = verified_addr.ok_or_else(|| EscaperDialError {
                     error: ProxyError::UpstreamConnect {
@@ -145,12 +198,39 @@ impl EgressEscaper {
                 })?;
 
                 let fut = async {
-                    if let Some(src_ip) = bind_ip {
+                    if bind_ip.is_some() || interface.is_some() {
                         let sock = match target {
                             SocketAddr::V4(_) => TcpSocket::new_v4()?,
                             SocketAddr::V6(_) => TcpSocket::new_v6()?,
                         };
-                        sock.bind(SocketAddr::new(*src_ip, 0))?;
+                        if let Some(iface) = interface {
+                            #[cfg(any(
+                                target_os = "android",
+                                target_os = "fuchsia",
+                                target_os = "linux"
+                            ))]
+                            {
+                                sock.bind_device(Some(iface.as_bytes()))?;
+                            }
+                            #[cfg(not(any(
+                                target_os = "android",
+                                target_os = "fuchsia",
+                                target_os = "linux"
+                            )))]
+                            {
+                                if bind_ip.is_none() {
+                                    return Err(std::io::Error::new(
+                                        std::io::ErrorKind::Unsupported,
+                                        format!(
+                                            "binding outbound socket to interface '{iface}' requires Linux SO_BINDTODEVICE (or specify bind_ip on this OS)"
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(src_ip) = bind_ip {
+                            sock.bind(SocketAddr::new(*src_ip, 0))?;
+                        }
                         sock.connect(target).await
                     } else {
                         TcpStream::connect(target).await

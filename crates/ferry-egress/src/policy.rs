@@ -4,7 +4,7 @@ use ferry_audit::AuditEngine;
 use ferry_config::validate::parse_cidr_or_ip;
 use ferry_config::{resolve_secret, FerryConfig};
 use ferry_core::{AtomicPosture, ClientInfo, GeoInfo, ProxyError, RequestContext, TrafficDirection};
-use ferry_escaper::{is_private_or_metadata_ip, EgressEscaper};
+use ferry_escaper::{is_private_or_metadata_ip, EgressDnsResolver, EgressEscaper};
 use ferry_expr::Condition;
 use ferry_mirror::{CompiledMirrorRule, MirrorFanout, MirrorRuleSpec, MirrorTarget};
 use ferry_plugin::{build_plugin_with_runtime, HttpPlugin};
@@ -101,6 +101,7 @@ pub struct CompiledEgressSnapshot {
     pub geo_resolver: GeoResolver,
     pub listeners: BTreeMap<String, Arc<CompiledEgressListener>>,
     pub policies_by_listener: BTreeMap<String, Vec<Arc<CompiledEgressPolicy>>>,
+    pub resolvers: BTreeMap<String, Arc<EgressDnsResolver>>,
     pub escapers: BTreeMap<String, Arc<EgressEscaper>>,
     pub xray_verifier: XRayVerifier,
     pub max_hops: u32,
@@ -191,9 +192,20 @@ impl CompiledEgressSnapshot {
             );
         }
 
+        let mut resolvers = BTreeMap::new();
+        for (name, rcfg) in &cfg.egress.dns {
+            resolvers.insert(
+                name.clone(),
+                Arc::new(EgressDnsResolver::from_config(name, rcfg)?),
+            );
+        }
+
         let mut escapers = BTreeMap::new();
         for (name, esc) in &cfg.egress.escapers {
-            escapers.insert(name.clone(), Arc::new(EgressEscaper::from_config(esc)?));
+            escapers.insert(
+                name.clone(),
+                Arc::new(EgressEscaper::from_config_with_resolvers(esc, &resolvers)?),
+            );
         }
 
         let mut plugins_map = BTreeMap::new();
@@ -329,6 +341,8 @@ impl CompiledEgressSnapshot {
                     .unwrap_or_else(|| {
                         let default_esc = Arc::new(EgressEscaper::Direct {
                             bind_ip: None,
+                            interface: None,
+                            resolver: resolvers.get("resolver").cloned(),
                             connect_timeout: std::time::Duration::from_secs(10),
                         });
                         ("direct_default".to_string(), default_esc)
@@ -370,6 +384,7 @@ impl CompiledEgressSnapshot {
             geo_resolver,
             listeners,
             policies_by_listener,
+            resolvers,
             escapers,
             xray_verifier,
             max_hops,
