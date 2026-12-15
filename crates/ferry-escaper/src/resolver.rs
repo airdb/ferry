@@ -34,6 +34,16 @@ pub enum DnsIpStrategy {
 }
 
 impl DnsIpStrategy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PreferIpv4 => "prefer_ipv4",
+            Self::PreferIpv6 => "prefer_ipv6",
+            Self::DualStack => "dualstack",
+            Self::Ipv4Only => "ipv4_only",
+            Self::Ipv6Only => "ipv6_only",
+        }
+    }
+
     pub fn parse(raw: &str) -> Result<Self, ProxyError> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "prefer_ipv4" | "" => Ok(Self::PreferIpv4),
@@ -88,6 +98,10 @@ impl EgressDnsResolver {
         &self.name
     }
 
+    pub fn strategy(&self) -> DnsIpStrategy {
+        self.strategy
+    }
+
     pub fn servers(&self) -> &[SocketAddr] {
         &self.servers
     }
@@ -110,6 +124,16 @@ impl EgressDnsResolver {
 
     /// Resolve `host` to a non-empty list of IPv4/IPv6 addresses using the configured upstream DNS servers.
     pub async fn resolve_ips(&self, raw_host: &str) -> Result<Vec<IpAddr>, String> {
+        self.resolve_ips_with_cache_status(raw_host)
+            .await
+            .map(|(ips, _)| ips)
+    }
+
+    /// Resolve `host` and also report whether the result was served from the in-memory TTL cache (`true = HIT`).
+    pub async fn resolve_ips_with_cache_status(
+        &self,
+        raw_host: &str,
+    ) -> Result<(Vec<IpAddr>, bool), String> {
         let host = raw_host
             .trim()
             .trim_end_matches('.')
@@ -120,7 +144,7 @@ impl EgressDnsResolver {
         let now = Instant::now();
         if let Some(entry) = self.cache.get(&host) {
             if entry.expires_at > now {
-                return Ok(entry.ips.clone());
+                return Ok((entry.ips.clone(), true));
             }
         }
 
@@ -195,7 +219,7 @@ impl EgressDnsResolver {
                 expires_at: Instant::now() + Duration::from_secs(ttl_secs),
             },
         );
-        Ok(resolved)
+        Ok((resolved, false))
     }
 
     async fn query_qtype_with_failover(
@@ -491,12 +515,18 @@ mod tests {
         };
         let resolver = EgressDnsResolver::from_config("public_dns", &rcfg).unwrap();
 
-        // 1. Successful resolution via custom DNS server + Anti-SSRF check
+        // 1. Successful resolution via custom DNS server + Anti-SSRF check (first = MISS, second = HIT)
         let resolved =
             resolve_and_verify_target_with_resolver("aid.run", 443, true, Some(&resolver))
                 .await
                 .unwrap();
         assert_eq!(resolved.chosen, "66.241.124.10:443".parse().unwrap());
+        assert_eq!(resolved.dns_cache_hit, Some(false));
+        let resolved_cached =
+            resolve_and_verify_target_with_resolver("aid.run", 443, true, Some(&resolver))
+                .await
+                .unwrap();
+        assert_eq!(resolved_cached.dns_cache_hit, Some(true));
 
         // 2. NXDOMAIN error includes compact resolver name AND configured DNS server address
         let err = resolve_and_verify_target_with_resolver("nx.aid.run", 443, true, Some(&resolver))

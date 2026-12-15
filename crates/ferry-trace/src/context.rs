@@ -227,11 +227,11 @@ pub fn sign_xray_token(secret: &[u8], unix_ts: u64) -> String {
     sign_xray_token_with_level(secret, unix_ts, 1)
 }
 
-/// Generates a tamper-proof HMAC-SHA256 signed `X-Ferry-Trace` header value for verbosity `level` (`1..=3`):
+/// Generates a tamper-proof HMAC-SHA256 signed `X-Ferry-Trace` header value for verbosity `level` (`1..=4`):
 /// - Level `1`: `ts=<unix>;sig=<hex>` (backwards-compatible)
-/// - Level `2` / `3`: `lvl=<2|3>;ts=<unix>;sig=<hex>` (level bound inside HMAC payload)
+/// - Level `2` / `3` / `4`: `lvl=<2|3|4>;ts=<unix>;sig=<hex>` (level bound inside HMAC payload)
 pub fn sign_xray_token_with_level(secret: &[u8], unix_ts: u64, level: u8) -> String {
-    let lvl = level.clamp(1, 3);
+    let lvl = level.clamp(1, 4);
     let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key size");
     if lvl == 1 {
         let ts_str = unix_ts.to_string();
@@ -284,7 +284,7 @@ fn verify_hmac_xray_level(raw: &str, secret: &[u8], max_skew_secs: u64) -> u8 {
         let payload = format!("lvl={raw_lvl};ts={ts}");
         mac.update(payload.as_bytes());
         if mac.verify_slice(&sig_bytes).is_ok() {
-            raw_lvl.min(3)
+            raw_lvl.min(4)
         } else {
             0
         }
@@ -298,7 +298,7 @@ fn verify_hmac_xray_level(raw: &str, secret: &[u8], max_skew_secs: u64) -> u8 {
     }
 }
 
-/// Parses a plain `X-Ferry-Trace` header value into a verbosity tier `0..=3`.
+/// Parses a plain `X-Ferry-Trace` header value into a verbosity tier `0..=4`.
 pub fn parse_plain_xray_level(s: &str) -> u8 {
     let t = s.trim();
     if t.is_empty()
@@ -310,7 +310,7 @@ pub fn parse_plain_xray_level(s: &str) -> u8 {
         return 0;
     }
     if let Ok(n) = t.parse::<u32>() {
-        return if n == 0 { 0 } else { (n.min(3)) as u8 };
+        return if n == 0 { 0 } else { (n.min(4)) as u8 };
     }
     1
 }
@@ -444,20 +444,22 @@ mod tests {
         let lan_ip: IpAddr = "10.1.2.3".parse().unwrap();
         let pub_ip: IpAddr = "203.0.113.50".parse().unwrap();
 
-        // Trusted LAN plain levels 0..=3 (and >=3 clamped to 3)
+        // Trusted LAN plain levels 0..=4 (and >=4 clamped to 4)
         assert_eq!(verifier.verify_level("0", Some(lan_ip)), 0);
         assert_eq!(verifier.verify_level("false", Some(lan_ip)), 0);
         assert_eq!(verifier.verify_level("1", Some(lan_ip)), 1);
         assert_eq!(verifier.verify_level("true", Some(lan_ip)), 1);
         assert_eq!(verifier.verify_level("2", Some(lan_ip)), 2);
         assert_eq!(verifier.verify_level("3", Some(lan_ip)), 3);
-        assert_eq!(verifier.verify_level("9", Some(lan_ip)), 3);
+        assert_eq!(verifier.verify_level("4", Some(lan_ip)), 4);
+        assert_eq!(verifier.verify_level("9", Some(lan_ip)), 4);
 
-        // Untrusted public IP cannot use plain levels 1..3
+        // Untrusted public IP cannot use plain levels 1..4
         assert_eq!(verifier.verify_level("2", Some(pub_ip)), 0);
         assert_eq!(verifier.verify_level("3", Some(pub_ip)), 0);
+        assert_eq!(verifier.verify_level("4", Some(pub_ip)), 0);
 
-        // Signed HMAC tokens preserve exact level 1, 2, 3 across public Internet
+        // Signed HMAC tokens preserve exact level 1, 2, 3, 4 across public Internet
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -465,9 +467,11 @@ mod tests {
         let tok1 = sign_xray_token_with_level(&secret, now, 1);
         let tok2 = sign_xray_token_with_level(&secret, now, 2);
         let tok3 = sign_xray_token_with_level(&secret, now, 3);
+        let tok4 = sign_xray_token_with_level(&secret, now, 4);
         assert_eq!(verifier.verify_level(&tok1, Some(pub_ip)), 1);
         assert_eq!(verifier.verify_level(&tok2, Some(pub_ip)), 2);
         assert_eq!(verifier.verify_level(&tok3, Some(pub_ip)), 3);
+        assert_eq!(verifier.verify_level(&tok4, Some(pub_ip)), 4);
 
         // Tampering `lvl=2` -> `lvl=3` invalidates HMAC signature and returns 0!
         let tampered = tok2.replacen("lvl=2;", "lvl=3;", 1);

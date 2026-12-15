@@ -70,6 +70,9 @@ pub(crate) struct EgressTraceState {
     pub(crate) close_reason: Option<String>,
     pub(crate) parent_proxy_status: Option<String>,
     pub(crate) parent_server_timing: Option<String>,
+    pub(crate) dns_source: Option<String>,
+    pub(crate) egress_bind: Option<String>,
+    pub(crate) tls_mode: Option<String>,
 }
 
 impl EgressServer {
@@ -371,6 +374,9 @@ impl EgressServer {
             close_reason: None,
             parent_proxy_status: None,
             parent_server_timing: None,
+            dns_source: None,
+            egress_bind: None,
+            tls_mode: None,
         };
 
         // 0. Multi-hop Proxy Loop Detection (`X-Ferry-Via` / `X-Ferry-Hop`)
@@ -556,7 +562,18 @@ impl EgressServer {
 
         // 4. Anti-SSRF DNS resolution & private-IP guard (via ferry-escaper)
         let verified_addr = match policy.escaper.as_ref() {
-            EgressEscaper::Direct { resolver, .. } => {
+            EgressEscaper::Direct {
+                bind_ip,
+                interface,
+                resolver,
+                ..
+            } => {
+                tstate.egress_bind = Some(match (interface, bind_ip) {
+                    (Some(i), Some(b)) => format!("iface={i},bind={b}"),
+                    (Some(i), None) => format!("iface={i}"),
+                    (None, Some(b)) => format!("bind={b}"),
+                    (None, None) => "default".into(),
+                });
                 let dt0 = tstate.timeline.begin();
                 match resolve_and_verify_target_with_resolver(
                     &dst_host,
@@ -567,6 +584,11 @@ impl EgressServer {
                 .await
                 {
                     Ok(resolved) => {
+                        tstate.dns_source = Some(match resolved.dns_cache_hit {
+                            Some(true) => format!("{},HIT", resolved.dns_source),
+                            Some(false) => format!("{},MISS", resolved.dns_source),
+                            None => resolved.dns_source.clone(),
+                        });
                         tstate.dns_resolved_ips =
                             resolved.all_ips.iter().map(|ip| ip.to_string()).collect();
                         tstate.ssrf_checked = policy.block_private_ips;
@@ -772,6 +794,7 @@ impl EgressServer {
                 match (snap.cert_agent.clone(), snap.mitm.upstream_tls.clone()) {
                     (Some(cert_agent), Some(up_tls)) => {
                         tstate.mitm_decrypted = true;
+                        tstate.tls_mode = Some(format!("mitm({})", cert_agent.mode()));
                         ctx.add_tag("mitm:selective");
                         Some((cert_agent, up_tls))
                     }
@@ -779,7 +802,10 @@ impl EgressServer {
                 }
             } else {
                 if mitm_decision == MitmDecision::BypassPinned {
+                    tstate.tls_mode = Some("bypass_pinned".into());
                     ctx.add_tag("mitm:bypass_pinned");
+                } else {
+                    tstate.tls_mode = Some("passthrough".into());
                 }
                 None
             };
@@ -1556,6 +1582,22 @@ fn inject_egress_trace_headers(
             format_match_steps_compact(&tstate.match_steps, Some(&tstate.dns_resolved_ips));
         if let Ok(v) = HeaderValue::from_str(&match_diag) {
             headers.insert(HeaderName::from_static("x-ferry-diag-match"), v);
+        }
+    }
+    if lvl >= 4 {
+        let net_diag = format!(
+            "dns={} egress={} tls={} dialed={}",
+            tstate.dns_source.as_deref().unwrap_or("-"),
+            tstate.egress_bind.as_deref().unwrap_or("default"),
+            tstate.tls_mode.as_deref().unwrap_or(if tstate.tunnel_mode {
+                "passthrough"
+            } else {
+                "plain"
+            }),
+            tstate.dialed_addr.as_deref().unwrap_or("-"),
+        );
+        if let Ok(v) = HeaderValue::from_str(&net_diag) {
+            headers.insert(HeaderName::from_static("x-ferry-diag-net"), v);
         }
     }
 }

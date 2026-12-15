@@ -2075,6 +2075,19 @@ fn inject_ingress_trace_headers(
             resp_headers.insert(HeaderName::from_static("x-ferry-diag-match"), v);
         }
     }
+    if lvl >= 4 {
+        let net_diag = format!(
+            "scheme={} listener={} upstream={} sub={} dialed={}",
+            ctx.scheme,
+            ctx.listener_name,
+            ctx.escaper_name.as_deref().unwrap_or("-"),
+            ctx.upstream_subcluster.as_deref().unwrap_or("-"),
+            ctx.upstream_addr.as_deref().unwrap_or("-"),
+        );
+        if let Ok(v) = HeaderValue::from_str(&net_diag) {
+            resp_headers.insert(HeaderName::from_static("x-ferry-diag-net"), v);
+        }
+    }
 }
 
 fn classify_ingress_plugin_code(category: &str, status: u16, verdict: &str) -> &'static str {

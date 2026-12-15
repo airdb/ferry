@@ -40,6 +40,8 @@ fn is_private_v6(ip: Ipv6Addr) -> bool {
 pub struct ResolvedTarget {
     pub chosen: SocketAddr,
     pub all_ips: Vec<IpAddr>,
+    pub dns_source: String,
+    pub dns_cache_hit: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -144,39 +146,52 @@ pub async fn resolve_and_verify_target_with_resolver(
         return Ok(ResolvedTarget {
             chosen: SocketAddr::new(ip, port),
             all_ips: vec![ip],
+            dns_source: "literal".into(),
+            dns_cache_hit: None,
         });
     }
 
-    let addrs: Vec<SocketAddr> = if let Some(custom) = resolver {
-        let ips = custom.resolve_ips(clean_host).await.map_err(|e| {
-            let tag = custom.diagnostic_tag();
-            SsrfResolveError {
-                error: ProxyError::UpstreamConnect {
-                    target: format!("{host}:{port}"),
-                    detail: format!("{tag}; {e}"),
-                },
-                resolved_ips: vec![],
-                blocked_ip: None,
-            }
-        })?;
-        ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
-    } else {
-        tokio::net::lookup_host((clean_host, port))
-            .await
-            .map_err(|e| {
-                let tag = format_dns_servers_tag();
-                let short_err = compact_os_dns_err(&e);
-                SsrfResolveError {
-                    error: ProxyError::UpstreamConnect {
-                        target: format!("{host}:{port}"),
-                        detail: format!("{tag}; {short_err}"),
-                    },
-                    resolved_ips: vec![],
-                    blocked_ip: None,
-                }
-            })?
-            .collect()
-    };
+    let (addrs, dns_source, dns_cache_hit): (Vec<SocketAddr>, String, Option<bool>) =
+        if let Some(custom) = resolver {
+            let (ips, cache_hit) =
+                custom
+                    .resolve_ips_with_cache_status(clean_host)
+                    .await
+                    .map_err(|e| {
+                        let tag = custom.diagnostic_tag();
+                        SsrfResolveError {
+                            error: ProxyError::UpstreamConnect {
+                                target: format!("{host}:{port}"),
+                                detail: format!("{tag}; {e}"),
+                            },
+                            resolved_ips: vec![],
+                            blocked_ip: None,
+                        }
+                    })?;
+            let src = format!("{}({})", custom.name(), custom.strategy().as_str());
+            (
+                ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect(),
+                src,
+                Some(cache_hit),
+            )
+        } else {
+            let list = tokio::net::lookup_host((clean_host, port))
+                .await
+                .map_err(|e| {
+                    let tag = format_dns_servers_tag();
+                    let short_err = compact_os_dns_err(&e);
+                    SsrfResolveError {
+                        error: ProxyError::UpstreamConnect {
+                            target: format!("{host}:{port}"),
+                            detail: format!("{tag}; {short_err}"),
+                        },
+                        resolved_ips: vec![],
+                        blocked_ip: None,
+                    }
+                })?
+                .collect();
+            (list, "system".into(), None)
+        };
 
     if addrs.is_empty() {
         let tag = resolver
@@ -212,6 +227,8 @@ pub async fn resolve_and_verify_target_with_resolver(
     Ok(ResolvedTarget {
         chosen: addrs[0],
         all_ips,
+        dns_source,
+        dns_cache_hit,
     })
 }
 

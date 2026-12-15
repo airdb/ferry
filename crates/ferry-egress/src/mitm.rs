@@ -729,6 +729,15 @@ async fn handle_mitm_inner_request(
         close_reason: None,
         parent_proxy_status: None,
         parent_server_timing: None,
+        dns_source: None,
+        egress_bind: None,
+        tls_mode: Some(
+            sess.snap
+                .cert_agent
+                .as_ref()
+                .map(|a| format!("mitm({})", a.mode()))
+                .unwrap_or_else(|| "mitm".into()),
+        ),
     };
 
     // 1. Header-stage plugins (`DlpPlugin` query guard, `LlmQuotaPlugin` RPM, `FingerprintPlugin`, `RateLimit`, `Waf`)
@@ -1472,6 +1481,9 @@ mod tests {
             close_reason: None,
             parent_proxy_status: None,
             parent_server_timing: None,
+            dns_source: None,
+            egress_bind: None,
+            tls_mode: None,
         };
         MitmTunnelContext {
             listener_name: "proxy_3128".into(),
