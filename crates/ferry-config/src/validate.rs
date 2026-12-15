@@ -323,6 +323,7 @@ pub fn validate_config(cfg: &FerryConfig) -> Result<(), ProxyError> {
                 "ingress dns resolver '{rname}' timeout_ms must be >= 1"
             )));
         }
+        validate_dns_strategy(&format!("ingress dns resolver '{rname}'"), &rcfg.strategy)?;
         for srv in &rcfg.servers {
             let trimmed = srv.trim();
             let valid = trimmed.parse::<SocketAddr>().is_ok()
@@ -470,6 +471,7 @@ pub fn validate_config(cfg: &FerryConfig) -> Result<(), ProxyError> {
                 "egress dns resolver '{rname}' timeout_ms must be >= 1"
             )));
         }
+        validate_dns_strategy(&format!("egress dns resolver '{rname}'"), &rcfg.strategy)?;
         for srv in &rcfg.servers {
             let trimmed = srv.trim();
             let valid = trimmed.parse::<SocketAddr>().is_ok()
@@ -786,6 +788,15 @@ fn validate_plugin(name: &str, plugin: &PluginConfig) -> Result<(), ProxyError> 
             .map_err(|e| ProxyError::Config(format!("plugin '{name}' invalid condition: {e}")))?;
     }
     Ok(())
+}
+
+fn validate_dns_strategy(owner: &str, raw: &str) -> Result<(), ProxyError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "prefer_ipv4" | "prefer_ipv6" | "dualstack" | "ipv4_only" | "ipv6_only" => Ok(()),
+        other => Err(ProxyError::Config(format!(
+            "{owner} unsupported DNS strategy '{other}' (expected prefer_ipv4|prefer_ipv6|dualstack|ipv4_only|ipv6_only)"
+        ))),
+    }
 }
 
 fn validate_upstream(name: &str, upstream: &UpstreamConfig) -> Result<(), ProxyError> {

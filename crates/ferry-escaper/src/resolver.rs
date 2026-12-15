@@ -24,13 +24,37 @@ struct CachedDnsEntry {
     expires_at: Instant,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DnsIpStrategy {
+    PreferIpv4,
+    PreferIpv6,
+    DualStack,
+    Ipv4Only,
+    Ipv6Only,
+}
+
+impl DnsIpStrategy {
+    pub fn parse(raw: &str) -> Result<Self, ProxyError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "prefer_ipv4" | "" => Ok(Self::PreferIpv4),
+            "prefer_ipv6" => Ok(Self::PreferIpv6),
+            "dualstack" => Ok(Self::DualStack),
+            "ipv4_only" => Ok(Self::Ipv4Only),
+            "ipv6_only" => Ok(Self::Ipv6Only),
+            other => Err(ProxyError::Config(format!(
+                "unsupported DNS strategy '{other}' (expected prefer_ipv4|prefer_ipv6|dualstack|ipv4_only|ipv6_only)"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct EgressDnsResolver {
     name: String,
     servers: Vec<SocketAddr>,
     timeout: Duration,
     fallback_cache_ttl: Duration,
-    prefer_ipv4: bool,
+    strategy: DnsIpStrategy,
     cache: DashMap<String, CachedDnsEntry>,
     tx_seq: AtomicU16,
 }
@@ -48,12 +72,13 @@ impl EgressDnsResolver {
                 ProxyError::Config(format!("egress resolver '{name}' invalid server '{raw}': {e}"))
             })?);
         }
+        let strategy = DnsIpStrategy::parse(&cfg.strategy)?;
         Ok(Self {
             name: name.to_string(),
             servers,
             timeout: Duration::from_millis(cfg.timeout_ms.max(100)),
             fallback_cache_ttl: Duration::from_secs(cfg.cache_ttl_secs.max(1)),
-            prefer_ipv4: cfg.prefer_ipv4,
+            strategy,
             cache: DashMap::new(),
             tx_seq: AtomicU16::new(0x1337),
         })
@@ -99,18 +124,12 @@ impl EgressDnsResolver {
             }
         }
 
-        let qtypes = if self.prefer_ipv4 {
-            [QTYPE_A, QTYPE_AAAA]
-        } else {
-            [QTYPE_AAAA, QTYPE_A]
-        };
-
         let mut resolved = Vec::new();
         let mut min_ttl: Option<u32> = None;
         let mut last_err: Option<String> = None;
 
-        for qtype in qtypes {
-            match self.query_qtype_with_failover(&host, qtype).await {
+        let mut absorb = |res: Result<(Vec<IpAddr>, Option<u32>), String>| -> bool {
+            match res {
                 Ok((ips, ttl)) => {
                     if let Some(t) = ttl {
                         min_ttl = Some(min_ttl.map_or(t, |cur| cur.min(t)));
@@ -120,14 +139,38 @@ impl EgressDnsResolver {
                             resolved.push(ip);
                         }
                     }
-                    // If preferred family succeeded, we already have usable addresses.
-                    if !resolved.is_empty() {
-                        break;
-                    }
                 }
                 Err(e) => {
                     last_err = Some(e);
                 }
+            }
+            !resolved.is_empty()
+        };
+
+        match self.strategy {
+            DnsIpStrategy::Ipv4Only => {
+                absorb(self.query_qtype_with_failover(&host, QTYPE_A).await);
+            }
+            DnsIpStrategy::Ipv6Only => {
+                absorb(self.query_qtype_with_failover(&host, QTYPE_AAAA).await);
+            }
+            DnsIpStrategy::PreferIpv4 => {
+                if !absorb(self.query_qtype_with_failover(&host, QTYPE_A).await) {
+                    absorb(self.query_qtype_with_failover(&host, QTYPE_AAAA).await);
+                }
+            }
+            DnsIpStrategy::PreferIpv6 => {
+                if !absorb(self.query_qtype_with_failover(&host, QTYPE_AAAA).await) {
+                    absorb(self.query_qtype_with_failover(&host, QTYPE_A).await);
+                }
+            }
+            DnsIpStrategy::DualStack => {
+                let (res_v4, res_v6) = tokio::join!(
+                    self.query_qtype_with_failover(&host, QTYPE_A),
+                    self.query_qtype_with_failover(&host, QTYPE_AAAA),
+                );
+                absorb(res_v4);
+                absorb(res_v6);
             }
         }
 
@@ -444,7 +487,7 @@ mod tests {
             servers: vec![dns_addr.to_string()],
             timeout_ms: 1500,
             cache_ttl_secs: 60,
-            prefer_ipv4: true,
+            strategy: "prefer_ipv4".into(),
         };
         let resolver = EgressDnsResolver::from_config("public_dns", &rcfg).unwrap();
 

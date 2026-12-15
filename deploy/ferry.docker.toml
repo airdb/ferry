@@ -172,8 +172,15 @@ addr = "0.0.0.0:3128"
 protocol = "http_connect"
 require_auth = false
 
+[egress.dns.resolver]
+servers = ["1.1.1.1:53", "8.8.8.8:53"]
+timeout_ms = 1500
+cache_ttl_secs = 60
+strategy = "prefer_ipv4" # prefer_ipv4 | prefer_ipv6 | dualstack | ipv4_only | ipv6_only
+
 [egress.escapers.direct_internet]
 type = "direct"
+resolver = "resolver"
 connect_timeout_secs = 10
 
 [egress.policies.public_apis]

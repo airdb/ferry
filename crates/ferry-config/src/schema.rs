@@ -638,9 +638,9 @@ pub struct EgressResolverConfig {
     /// Fallback / minimum cache TTL in seconds (default `60`)
     #[serde(default = "default_resolver_cache_ttl_secs")]
     pub cache_ttl_secs: u64,
-    /// Query IPv4 (A) records before IPv6 (AAAA) records (default `true`)
-    #[serde(default = "default_true")]
-    pub prefer_ipv4: bool,
+    /// IP resolution strategy: `"prefer_ipv4"` (default) | `"prefer_ipv6"` | `"dualstack"` | `"ipv4_only"` | `"ipv6_only"`
+    #[serde(default = "default_resolver_strategy")]
+    pub strategy: String,
 }
 
 impl Default for EgressResolverConfig {
@@ -649,7 +649,7 @@ impl Default for EgressResolverConfig {
             servers: Vec::new(),
             timeout_ms: default_resolver_timeout_ms(),
             cache_ttl_secs: default_resolver_cache_ttl_secs(),
-            prefer_ipv4: true,
+            strategy: default_resolver_strategy(),
         }
     }
 }
@@ -660,6 +660,10 @@ fn default_resolver_timeout_ms() -> u64 {
 
 fn default_resolver_cache_ttl_secs() -> u64 {
     60
+}
+
+fn default_resolver_strategy() -> String {
+    "prefer_ipv4".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
